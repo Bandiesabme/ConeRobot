@@ -790,7 +790,9 @@ function handleBinaryFoxgloveMessage(robotId, buffer, subIdToTopic, channelIdToT
 
                 const hasFreshHeadingTopic = r.imu.last_heading_topic_time && (Date.now() - r.imu.last_heading_topic_time < 2000);
                 if (!hasFreshHeadingTopic) {
-                  r.imu.heading = Number(yaw.toFixed(1));
+                  const offset = r.imu.enu_offset_deg || 0.0;
+                  const fused = (((yaw + offset) % 360) + 360) % 360;
+                  r.imu.heading = Number(fused.toFixed(1));
                 }
               }
             }
@@ -1049,7 +1051,9 @@ function handleParsedRobotMessage(robotId, topic, data) {
 
         const hasFreshHeadingTopic = r.imu.last_heading_topic_time && (Date.now() - r.imu.last_heading_topic_time < 2000);
         if (!hasFreshHeadingTopic) {
-          r.imu.heading = Number(yaw.toFixed(1));
+          const offset = r.imu.enu_offset_deg || 0.0;
+          const fused = (((yaw + offset) % 360) + 360) % 360;
+          r.imu.heading = Number(fused.toFixed(1));
         }
       }
     }

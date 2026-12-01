@@ -63,7 +63,10 @@ function createRobotIcon(robotId, headingDeg, gpsMode, isLidarOnly) {
   else if (gpsMode === 'FLOAT' || gpsMode === '3D FIX') strokeColor = '#f59e0b';
   else if (gpsMode === 'NO FIX' || !gpsMode) strokeColor = '#ef4444';
 
-  const rot = (headingDeg !== null && !isNaN(headingDeg)) ? headingDeg : 0;
+  // Convert ROS ENU (0°=East, 90°=North, CCW+) -> CSS Compass CW from North (0°=North, 90°=East, CW+)
+  const rot = (headingDeg !== null && !isNaN(headingDeg))
+    ? Number(((((90.0 - Number(headingDeg)) % 360.0) + 360.0) % 360.0).toFixed(1))
+    : 0;
 
   const svgHtml = `
     <div class="robot-map-pin" style="transform: rotate(${rot}deg);" title="ConeRobot ${rNum}">

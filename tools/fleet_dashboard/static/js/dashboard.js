@@ -290,6 +290,8 @@ function renderUIUpdates() {
 let wifiPingTimer = null;
 let wifiPingInFlight = false;
 let lastWifiBarsRenderKey = '';
+let lastModalNeedleDeg = null;
+let lastModalNeedleRobotId = null;
 
 function syncModalFlapVisibility() {
   const snrBody = document.getElementById('modal-snr-body');
@@ -600,9 +602,20 @@ function updateModalContent(r) {
 
   const heading = r.imu.heading;
   if (heading !== null && !isNaN(heading)) {
-    document.getElementById('modal-heading-val').innerText = `${heading}°`;
-    document.getElementById('modal-needle').style.transform = `rotate(${heading}deg)`;
-    document.getElementById('modal-yaw').innerText = `${heading}°`;
+    const enuDeg = Number(heading);
+    // Convert ROS ENU (0°=East, 90°=North, CCW+) -> Compass CW from North (0°=North, 90°=East, CW+)
+    const targetNeedleDeg = (((90.0 - enuDeg) % 360.0) + 360.0) % 360.0;
+    if (lastModalNeedleDeg === null || lastModalNeedleRobotId !== r.id) {
+      lastModalNeedleDeg = targetNeedleDeg;
+      lastModalNeedleRobotId = r.id;
+    } else {
+      const curMod = ((lastModalNeedleDeg % 360.0) + 360.0) % 360.0;
+      const delta = ((targetNeedleDeg - curMod + 540.0) % 360.0) - 180.0;
+      lastModalNeedleDeg += delta;
+    }
+    document.getElementById('modal-heading-val').innerText = `${enuDeg.toFixed(1)}°`;
+    document.getElementById('modal-needle').style.transform = `rotate(${lastModalNeedleDeg.toFixed(1)}deg)`;
+    document.getElementById('modal-yaw').innerText = `${enuDeg.toFixed(1)}°`;
   } else {
     document.getElementById('modal-heading-val').innerText = '--';
     document.getElementById('modal-yaw').innerText = 'No Data';
