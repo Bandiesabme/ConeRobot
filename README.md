@@ -55,13 +55,13 @@ The system uses a **Remote-Brain + Onboard State-Driven Motion Primitive Archite
 | **M2A / M2B** | Right Motor Terminals | - | Right DC Motor Output |
 | **POWER (+/-)** | External Battery (7V–30V DC)| - | Motor Power Input |
 
-### MikroE BNO08x IMU (I2C - 4 Wires Only)
+### MikroE BNO08x IMU & INA219 (I2C1 on Pins 19 & 23 — 4 Wires Only)
 | MikroE Click Pin | Raspberry Pi 5 Pin | Function | Notes |
 | :--- | :--- | :--- | :--- |
-| **3V3** | Pin 1 | 3.3V Power | Clean 3.3V power rail |
-| **GND** | Pin 9 | Ground | Common Ground |
-| **SDA** | Pin 3 | GPIO 2 (I2C SDA) | Shared with INA219 |
-| **SCL** | Pin 5 | GPIO 3 (I2C SCL) | Shared with INA219 |
+| **3V3** | Pin 1 (or Pin 17) | 3.3V Power | Clean 3.3V power rail |
+| **GND** | Pin 9 (or Pin 25) | Ground | Common Ground |
+| **SDA** | Pin 19 | GPIO 10 (I2C1 SDA1) | Shared with INA219 (`dtoverlay=i2c1-pi5,pins_10_11,baudrate=100000`) |
+| **SCL** | Pin 23 | GPIO 11 (I2C1 SCL1) | Shared with INA219 (`dtoverlay=i2c1-pi5,pins_10_11,baudrate=100000`) |
 
 *(Note: `INT` and `RST` pins are left completely unconnected. The sensor uses automatic hardware Power-On Reset and 50 Hz I2C polling).*
 

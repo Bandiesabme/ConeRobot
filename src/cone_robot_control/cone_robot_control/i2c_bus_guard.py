@@ -8,9 +8,10 @@ Why this exists:
      system_info_node can interleave between BNO08x (0x4A) transactions and
      desync the BNO08x I2C state machine.
   2. If EMI (e.g., brushed motor PWM) or an interrupted read leaves a slave
-     holding SDA LOW (GPIO2=0, GPIO3=1), Pi 5's i2c-designware logs
-     'controller timed out' until cleared. This helper recovers automatically
-     via an optional BNO08x RST GPIO pin and/or open-drain 16-clock SCL clear.
+     holding SDA LOW (default GPIO10=0, GPIO11=1 on Pi 5 `i2c1-pi5,pins_10_11`),
+     Pi 5's i2c-designware logs 'controller timed out' until cleared. This
+     helper recovers automatically via an optional BNO08x RST GPIO pin and/or
+     open-drain 16-clock SCL clear using `pinctrl` (restoring RP1 alt func a3).
 """
 
 from contextlib import contextmanager
@@ -20,6 +21,11 @@ import shutil
 import subprocess
 import time
 from typing import Optional, Tuple
+
+
+DEFAULT_I2C1_SDA_GPIO = 10  # Physical Pin 19 (SDA1 via dtoverlay=i2c1-pi5,pins_10_11)
+DEFAULT_I2C1_SCL_GPIO = 11  # Physical Pin 23 (SCL1 via dtoverlay=i2c1-pi5,pins_10_11)
+DEFAULT_I2C1_ALT_FUNC = "a3"  # RP1 alternate function a3 = SDA1/SCL1 on both GPIO 2/3 and 10/11
 
 
 @contextmanager
@@ -68,16 +74,31 @@ def _open_rp1_gpiochip():
     return lgpio, lgpio.gpiochip_open(0)
 
 
-def read_i2c1_sda_level(sda_pin: int = 23) -> Optional[int]:
-    """Returns current logic level (0 or 1) of Pi 5 SDA line (default GPIO 23, fallback GPIO 2), or None."""
-    try:
-        lgpio, h = _open_rp1_gpiochip()
-        try:
-            return int(lgpio.gpio_read(h, int(sda_pin)))
-        finally:
-            lgpio.gpiochip_close(h)
-    except Exception:
+def read_i2c1_sda_level(sda_gpio: int = DEFAULT_I2C1_SDA_GPIO) -> Optional[int]:
+    """
+    Safely reads Pi 5 I2C1 SDA GPIO level WITHOUT altering its I2C1 pinmux.
+    IMPORTANT: Never use lgpio.gpio_read(h, pin) on active Pi 5 hardware I2C pins —
+    lgpio implicitly claims the pin as a plain GPIO input and disconnects it from
+    hardware I2C1 (a3) until reboot! Uses `pinctrl get <pin>` (read-only).
+    """
+    pinctrl_bin = shutil.which("pinctrl")
+    if not pinctrl_bin:
         return None
+    try:
+        res = subprocess.run(
+            [pinctrl_bin, "get", str(int(sda_gpio))],
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+        )
+        out = res.stdout or ""
+        if "| hi" in out:
+            return 1
+        if "| lo" in out:
+            return 0
+    except Exception:
+        pass
+    return None
 
 
 def pulse_reset_pin(reset_pin: int, low_ms: int = 25, settle_ms: int = 150) -> bool:
@@ -104,19 +125,25 @@ def pulse_reset_pin(reset_pin: int, low_ms: int = 25, settle_ms: int = 150) -> b
         return False
 
 
-def clear_i2c1_bus_pinctrl(sda_pin: int = 23, scl_pin: int = 24, max_clocks: int = 16) -> Tuple[bool, str]:
+def clear_i2c1_bus_pinctrl(
+    sda_gpio: int = DEFAULT_I2C1_SDA_GPIO,
+    scl_gpio: int = DEFAULT_I2C1_SCL_GPIO,
+    alt_func: str = DEFAULT_I2C1_ALT_FUNC,
+    max_clocks: int = 16,
+) -> Tuple[bool, str]:
     """
-    Open-drain safe I2C bus clear (UM10204 §3.1.16) using Raspberry Pi's `pinctrl`:
-      - Toggles SCL between drive-LOW (`op dl`) and pull-up release (`ip pu`)
-        up to `max_clocks` times until SDA releases to HIGH.
-      - Generates a STOP condition, then releases lines back to input with pull-up.
+    Open-drain safe I2C1 bus clear (UM10204 §3.1.16) using Raspberry Pi's `pinctrl`:
+      - Toggles SCL GPIO (default GPIO 11 / Pin 23) between drive-LOW (`op dl`)
+        and pull-up release (`ip pu`) up to `max_clocks` times until SDA GPIO
+        (default GPIO 10 / Pin 19) releases to HIGH.
+      - Generates a STOP condition, then ALWAYS restores SDA & SCL to `a3 pu` (I2C1).
     """
     pinctrl_bin = shutil.which("pinctrl")
     if not pinctrl_bin:
         return False, "pinctrl not installed (install with: sudo apt install -y raspi-utils)"
 
-    sda_str = str(sda_pin)
-    scl_str = str(scl_pin)
+    sda = str(int(sda_gpio))
+    scl = str(int(scl_gpio))
 
     def _run(*args):
         return subprocess.run(
@@ -127,47 +154,56 @@ def clear_i2c1_bus_pinctrl(sda_pin: int = 23, scl_pin: int = 24, max_clocks: int
         )
 
     def _sda_is_high() -> bool:
-        res = _run("get", sda_str)
+        res = _run("get", sda)
         return "| hi" in (res.stdout or "")
 
     try:
         # Release SDA as input with pull-up and clock SCL open-drain until SDA returns HIGH
-        _run("set", sda_str, "ip", "pu")
+        _run("set", sda, "ip", "pu")
         clocks_sent = 0
         for _ in range(max_clocks):
             if _sda_is_high():
                 break
-            _run("set", scl_str, "op", "dl")
+            _run("set", scl, "op", "dl")
             time.sleep(0.0005)
-            _run("set", scl_str, "ip", "pu")
+            _run("set", scl, "ip", "pu")
             time.sleep(0.0005)
             clocks_sent += 1
 
         # Send I2C STOP condition: SCL low -> SDA low -> SCL high -> SDA high
-        _run("set", scl_str, "op", "dl")
+        _run("set", scl, "op", "dl")
         time.sleep(0.0005)
-        _run("set", sda_str, "op", "dl")
+        _run("set", sda, "op", "dl")
         time.sleep(0.0005)
-        _run("set", scl_str, "ip", "pu")
+        _run("set", scl, "ip", "pu")
         time.sleep(0.0005)
-        _run("set", sda_str, "ip", "pu")
+        _run("set", sda, "ip", "pu")
         time.sleep(0.001)
 
         sda_ok = _sda_is_high()
-        return sda_ok, f"pinctrl 9-clock clear ({clocks_sent} clocks, SDA={'HIGH' if sda_ok else 'STILL LOW'})"
+        return (
+            sda_ok,
+            f"pinctrl 9-clock clear on GPIO{sda}/{scl} ({clocks_sent} clocks, SDA={'HIGH' if sda_ok else 'STILL LOW'})",
+        )
     except Exception as e:
         return False, f"pinctrl recovery error: {e}"
     finally:
+        # ALWAYS restore Pi 5 RP1 SDA & SCL back to hardware I2C1 alt function (a3 pu)
         try:
-            _run("set", sda_str, "ip", "pu")
-            _run("set", scl_str, "ip", "pu")
+            _run("set", sda, alt_func, "pu")
+            _run("set", scl, alt_func, "pu")
         except Exception:
             pass
 
 
-def recover_i2c1_bus(reset_pin: int = -1, sda_pin: int = 23, scl_pin: int = 24) -> Tuple[bool, str]:
+def recover_i2c1_bus(
+    reset_pin: int = -1,
+    sda_gpio: int = DEFAULT_I2C1_SDA_GPIO,
+    scl_gpio: int = DEFAULT_I2C1_SCL_GPIO,
+    alt_func: str = DEFAULT_I2C1_ALT_FUNC,
+) -> Tuple[bool, str]:
     """
-    Attempts automatic non-reboot recovery of a stuck I2C bus (SDA=0):
+    Attempts automatic non-reboot recovery of a stuck I2C1 bus (SDA=0):
       1. Pulses hardware RST GPIO if configured (`reset_pin >= 0`).
       2. Runs open-drain `pinctrl` SCL clock-clear if SDA is still LOW.
     """
@@ -175,21 +211,21 @@ def recover_i2c1_bus(reset_pin: int = -1, sda_pin: int = 23, scl_pin: int = 24) 
 
     if reset_pin is not None and int(reset_pin) >= 0:
         if pulse_reset_pin(int(reset_pin)):
-            sda = read_i2c1_sda_level(sda_pin=sda_pin)
-            notes.append(f"RST GPIO{int(reset_pin)} pulsed (SDA={sda})")
+            sda = read_i2c1_sda_level(sda_gpio=sda_gpio)
+            notes.append(f"RST GPIO{int(reset_pin)} pulsed (SDA GPIO{int(sda_gpio)}={sda})")
             if sda == 1:
                 return True, "; ".join(notes)
         else:
             notes.append(f"RST GPIO{int(reset_pin)} pulse failed")
 
-    sda_before = read_i2c1_sda_level(sda_pin=sda_pin)
+    sda_before = read_i2c1_sda_level(sda_gpio=sda_gpio)
     if sda_before == 1:
-        return True, "; ".join(notes) if notes else "SDA already HIGH"
+        return True, "; ".join(notes) if notes else f"SDA GPIO{int(sda_gpio)} already HIGH"
 
-    ok, detail = clear_i2c1_bus_pinctrl(sda_pin=sda_pin, scl_pin=scl_pin)
+    ok, detail = clear_i2c1_bus_pinctrl(sda_gpio=sda_gpio, scl_gpio=scl_gpio, alt_func=alt_func)
     notes.append(detail)
     if ok:
         return True, "; ".join(notes)
 
-    sda_after = read_i2c1_sda_level(sda_pin=sda_pin)
+    sda_after = read_i2c1_sda_level(sda_gpio=sda_gpio)
     return (sda_after == 1), "; ".join(notes)

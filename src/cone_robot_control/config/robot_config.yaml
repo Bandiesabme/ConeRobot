@@ -23,10 +23,12 @@ mdd10_motor_controller:
     nominal_battery_v: 12.0    # Reference 3S LiPo voltage for automatic PWM compensation
     cmd_timeout: 0.75          # Safety watchdog timeout (seconds; avoids false stops on brief Wi-Fi jitter)
 
-# 2. BNO08x IMU Sensor Settings (MikroE Click / I2C)
+# 2. BNO08x IMU Sensor Settings (MikroE Click / I2C1 on Pins 19 & 23 via i2c1-pi5,pins_10_11)
 bno08x_node:
   ros__parameters:
     i2c_address: 74            # 0x4A in decimal
+    i2c_sda_gpio: 10           # GPIO 10 / Pin 19 (SDA1 via dtoverlay=i2c1-pi5,pins_10_11,baudrate=100000)
+    i2c_scl_gpio: 11           # GPIO 11 / Pin 23 (SCL1 via dtoverlay=i2c1-pi5,pins_10_11,baudrate=100000)
     reset_pin: -1              # Optional: connect BNO08x RST to GPIO 17 (Pin 11) and set 17 for instant auto-recovery
     frame_id: "imu_link"       # IMU TF frame
     publish_rate_hz: 50.0      # Output publication frequency (Hz)
@@ -87,8 +89,8 @@ primitive_motion_controller:
 system_info_node:
   ros__parameters:
     publish_rate_hz: 0.5              # Host CPU/RAM/Temp/Wi-Fi update rate (Hz)
-    enable_battery_monitor: true      # INA219 Bus Voltage monitor on /dev/i2c-1
-    battery_i2c_bus: 1                # Pi 5 I2C bus 1 (kernel-locked alongside IMU)
+    enable_battery_monitor: true      # INA219 Bus Voltage monitor on /dev/i2c-1 (Pins 19 & 23: GPIO 10/11)
+    battery_i2c_bus: 1                # Pi 5 I2C bus 1 (GPIO 10 SDA / GPIO 11 SCL, flock-guarded alongside IMU)
     battery_i2c_address: 64           # 0x40 in decimal (default CJMCU-219 / INA219)
     battery_publish_rate_hz: 1.0      # 1 Hz /battery_state publication
     battery_cell_count: 3             # 3S LiPo (uses 21-point real LiPo SoC curve)

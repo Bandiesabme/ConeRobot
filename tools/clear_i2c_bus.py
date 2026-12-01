@@ -1,171 +1,108 @@
 #!/usr/bin/env python3
 """
-I2C Bus Lockup Recovery Tool (NXP I2C Bus Clear Specification)
---------------------------------------------------------------
-When an I2C slave is interrupted while transmitting a byte with a '0' bit,
-it holds SDA low indefinitely while waiting for SCL clocks.
-This script generates 9 clock pulses on SCL (GPIO 3) followed by a STOP
-condition to force the stuck slave to release SDA.
+I2C1 Bus Lockup Recovery Tool for Raspberry Pi 5 (NXP UM10204 §3.1.16)
+----------------------------------------------------------------------
+Default ConeRobot Pi 5 I2C1 pinout (`dtoverlay=i2c1-pi5,pins_10_11,baudrate=100000`):
+  - SDA1: GPIO 10 (Physical Pin 19)
+  - SCL1: GPIO 11 (Physical Pin 23)
+  - RP1 Alternate Function: a3
+
+IMPORTANT (Raspberry Pi 5 RP1):
+  Never use `lgpio` or `gpiod` on active hardware I2C pins — claiming them as
+  plain GPIOs disconnects the RP1 hardware I2C1 pinmux (`a3`) until reboot.
+  This tool uses `pinctrl` exclusively, pulses SCL open-drain (`op dl` / `ip pu`),
+  generates an I2C STOP condition, and ALWAYS restores `a3 pu` on both pins.
+
+Usage:
+  python3 tools/clear_i2c_bus.py
+  python3 tools/clear_i2c_bus.py --sda 10 --scl 11
+  python3 tools/clear_i2c_bus.py --sda 10 --scl 11 --reset-pin 17
 """
 
+import argparse
+import os
+import shutil
+import subprocess
 import sys
-import time
 
-print("=" * 60)
-print("  🛠️ CONE ROBOT — I2C BUS RECOVERY & UNSTICK TOOL")
-print("=" * 60)
+# Reuse the ROS 2 package's i2c_bus_guard helper directly
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PKG_DIR = os.path.join(REPO_ROOT, "src", "cone_robot_control", "cone_robot_control")
+if PKG_DIR not in sys.path:
+    sys.path.insert(0, PKG_DIR)
 
-try:
-    import gpiod
-    from gpiod.line import Direction, Value
-    HAS_GPIOD = True
-except ImportError:
-    HAS_GPIOD = False
-
-try:
-    import lgpio
-    HAS_LGPIO = True
-except ImportError:
-    HAS_LGPIO = False
-
-if not HAS_GPIOD and not HAS_LGPIO:
-    print("❌ Neither gpiod nor lgpio library found.")
-    print("   Run: sudo apt install -y python3-libgpiod python3-lgpio")
-    sys.exit(1)
+from i2c_bus_guard import (  # noqa: E402
+    DEFAULT_I2C1_ALT_FUNC,
+    DEFAULT_I2C1_SCL_GPIO,
+    DEFAULT_I2C1_SDA_GPIO,
+    clear_i2c1_bus_pinctrl,
+    i2c_bus_lock,
+    pulse_reset_pin,
+    read_i2c1_sda_level,
+)
 
 
-def recover_with_lgpio():
-    print("Attempting bus recovery via lgpio...")
-    # On Raspberry Pi 5, RP1 40-pin header is gpiochip4
-    # On Pi 4 / Pi Zero, it is gpiochip0
-    for chip_num in [4, 0]:
-        try:
-            h = lgpio.gpiochip_open(chip_num)
-        except Exception:
-            continue
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Safe open-drain I2C1 bus clear for Raspberry Pi 5 (restores RP1 a3 pinmux)."
+    )
+    parser.add_argument("--sda", type=int, default=DEFAULT_I2C1_SDA_GPIO, help="SDA BCM GPIO (default: 10 / Pin 19)")
+    parser.add_argument("--scl", type=int, default=DEFAULT_I2C1_SCL_GPIO, help="SCL BCM GPIO (default: 11 / Pin 23)")
+    parser.add_argument("--alt", type=str, default=DEFAULT_I2C1_ALT_FUNC, help="RP1 I2C alt function (default: a3)")
+    parser.add_argument("--reset-pin", type=int, default=-1, help="Optional BNO08x active-low RST BCM GPIO (-1 = none)")
+    parser.add_argument("--force", action="store_true", help="Send 16 open-drain clocks even if SDA already reads HIGH")
+    args = parser.parse_args()
 
-        try:
-            # Read initial state
-            sda_initial = lgpio.gpio_read(h, 2)
-            scl_initial = lgpio.gpio_read(h, 3)
-            print(f"  Initial State on gpiochip{chip_num}: SDA={sda_initial}, SCL={scl_initial}")
+    print("=" * 64)
+    print(f"  🛠️ CONE ROBOT — Pi 5 I2C1 BUS RECOVERY (GPIO {args.sda} SDA / GPIO {args.scl} SCL)")
+    print("=" * 64)
 
-            if sda_initial == 1 and scl_initial == 1:
-                print("  ✓ Bus is already free (both SDA and SCL are HIGH).")
-                lgpio.gpiochip_close(h)
-                return True
+    pinctrl_bin = shutil.which("pinctrl")
+    if not pinctrl_bin:
+        print("❌ `pinctrl` is not installed.")
+        print("   Do NOT use lgpio/gpiod on Pi 5 hardware I2C pins (it breaks I2C1 pinmux until reboot).")
+        print("   Install pinctrl or power-cycle the robot (unplug LiPo for 10s).")
+        return 1
 
-            print("  Generating 9 SCL clock pulses to flush slave shift register...")
-            # Claim SCL as output, initially high
-            lgpio.gpio_claim_output(h, 3, 1)
+    status = subprocess.run([pinctrl_bin, "get", f"{args.sda},{args.scl}"], capture_output=True, text=True)
+    print("Initial pinmux:")
+    for line in (status.stdout or "").strip().splitlines():
+        print(f"  {line}")
 
-            for i in range(1, 10):
-                lgpio.gpio_write(h, 3, 0)
-                time.sleep(0.0001)
-                lgpio.gpio_write(h, 3, 1)
-                time.sleep(0.0001)
+    with i2c_bus_lock(1):
+        if args.reset_pin >= 0:
+            ok_rst = pulse_reset_pin(args.reset_pin)
+            print(f"  RST GPIO {args.reset_pin} pulse: {'OK' if ok_rst else 'FAILED'}")
 
-            # Generate STOP condition: SDA low -> high while SCL is high
-            lgpio.gpio_claim_output(h, 2, 0)
-            time.sleep(0.0001)
-            lgpio.gpio_write(h, 3, 1)
-            time.sleep(0.0001)
-            lgpio.gpio_write(h, 2, 1)
-            time.sleep(0.0001)
+        sda_level = read_i2c1_sda_level(sda_gpio=args.sda)
+        if sda_level == 1 and not args.force:
+            # Make sure both pins are in hardware I2C1 alt function (`a3 pu`)
+            subprocess.run([pinctrl_bin, "set", str(args.sda), args.alt, "pu"], check=False)
+            subprocess.run([pinctrl_bin, "set", str(args.scl), args.alt, "pu"], check=False)
+            print(f"  ✓ SDA (GPIO {args.sda}) is already HIGH and hardware I2C1 ({args.alt} pu) is ensured.")
+            print("  (Pass --force to pulse SCL clocks anyway.)")
+            ok = True
+        else:
+            ok, detail = clear_i2c1_bus_pinctrl(
+                sda_gpio=args.sda,
+                scl_gpio=args.scl,
+                alt_func=args.alt,
+                max_clocks=16,
+            )
+            print(f"  Result: {detail}")
 
-            # Release lines back to input so I2C peripheral can use them
-            lgpio.gpio_claim_input(h, 2)
-            lgpio.gpio_claim_input(h, 3)
+    after = subprocess.run([pinctrl_bin, "get", f"{args.sda},{args.scl}"], capture_output=True, text=True)
+    print("Final pinmux:")
+    for line in (after.stdout or "").strip().splitlines():
+        print(f"  {line}")
 
-            sda_final = lgpio.gpio_read(h, 2)
-            scl_final = lgpio.gpio_read(h, 3)
-            lgpio.gpiochip_close(h)
-
-            print(f"  Final State: SDA={sda_final}, SCL={scl_final}")
-            if sda_final == 1 and scl_final == 1:
-                print("  🎉 SUCCESS! I2C Bus cleared! Slave has released SDA.")
-                return True
-            else:
-                print(f"  ⚠️ SDA is still {sda_final}. May be a physical hardware short to GND.")
-                return False
-        except Exception as e:
-            lgpio.gpiochip_close(h)
-            print(f"  lgpio on chip {chip_num} error: {e}")
-
-    return False
-
-
-def recover_with_gpiod():
-    print("Attempting bus recovery via gpiod...")
-    import os
-    for dev in sorted(os.listdir('/dev')):
-        if not dev.startswith('gpiochip'):
-            continue
-        chip_path = f"/dev/{dev}"
-        try:
-            chip = gpiod.Chip(chip_path)
-            # Find offsets for GPIO2 and GPIO3
-            offset_sda = None
-            offset_scl = None
-            for offset in range(chip.get_info().num_lines):
-                info = chip.get_line_info(offset)
-                if info.name == 'GPIO2':
-                    offset_sda = offset
-                elif info.name == 'GPIO3':
-                    offset_scl = offset
-
-            if offset_sda is None or offset_scl is None:
-                chip.close()
-                continue
-
-            print(f"  Found GPIO2/GPIO3 on {chip_path} (SDA={offset_sda}, SCL={offset_scl})")
-            
-            # Configure request for SCL and SDA
-            line_settings = {
-                offset_scl: gpiod.LineSettings(direction=Direction.OUTPUT, output_value=Value.ACTIVE),
-                offset_sda: gpiod.LineSettings(direction=Direction.OUTPUT, output_value=Value.ACTIVE),
-            }
-            
-            with chip.request_lines(consumer="i2c_recover", config=line_settings) as req:
-                # 9 clock pulses on SCL
-                for _ in range(9):
-                    req.set_value(offset_scl, Value.INACTIVE)
-                    time.sleep(0.0001)
-                    req.set_value(offset_scl, Value.ACTIVE)
-                    time.sleep(0.0001)
-
-                # Send STOP condition
-                req.set_value(offset_sda, Value.INACTIVE)
-                time.sleep(0.0001)
-                req.set_value(offset_scl, Value.ACTIVE)
-                time.sleep(0.0001)
-                req.set_value(offset_sda, Value.ACTIVE)
-                time.sleep(0.0001)
-
-            chip.close()
-            print("  Clock pulses and STOP condition generated via gpiod.")
-            return True
-        except Exception as e:
-            print(f"  gpiod on {chip_path} note: {e}")
-
-    return False
+    print("=" * 64)
+    if ok:
+        print("Run: i2cdetect -y 1  (expect 0x40 INA219 and 0x4A BNO08x)")
+        return 0
+    print("⚠️ SDA is still LOW. Power-cycle the robot (unplug LiPo for 10s) or check wiring.")
+    return 1
 
 
-success = False
-if HAS_LGPIO:
-    try:
-        success = recover_with_lgpio()
-    except Exception as e:
-        print(f"lgpio failed: {e}")
-
-if not success and HAS_GPIOD:
-    try:
-        success = recover_with_gpiod()
-    except Exception as e:
-        print(f"gpiod failed: {e}")
-
-print("=" * 60)
-if success:
-    print("Run: sudo i2cdetect -y 1 to verify!")
-else:
-    print("If SDA remains 0, power-cycle the board completely (unplug LiPo 10s).")
+if __name__ == "__main__":
+    sys.exit(main())

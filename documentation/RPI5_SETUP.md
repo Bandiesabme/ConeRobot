@@ -120,11 +120,11 @@ Ensure the following settings are present at the bottom:
 # 1. Enable full 1.6A USB current draw for LiDAR and sensors (Required for 5V 5A DC-DC step-down converters)
 usb_max_current_enable=1
 
-# 2. I2C Bus Speed Configuration
-# For short jumper wires (< 20 cm): Use 400 kHz for fast low-latency transfers
-dtparam=i2c_arm=on,i2c_arm_baudrate=400000
-# For long wires (> 30 cm / close to motor cables): Use 100 kHz standard for noise immunity
-# dtparam=i2c_arm=on,i2c_arm_baudrate=100000
+# 2. I2C1 Bus Configuration (100 kHz on alternate Pi 5 Pins 19 & 23: GPIO 10 SDA1 / GPIO 11 SCL1)
+# Isolates BNO08x + INA219 from Waveshare LC29H GPS HAT's I2C level-shifter on Pins 3 & 5.
+# Requires SPI0 to remain disabled (SPI1 remains 100% free on Pins 35, 36, 38, 40).
+dtparam=i2c_arm=on,i2c_arm_baudrate=100000
+dtoverlay=i2c1-pi5,pins_10_11,baudrate=100000
 ```
 
 Save (`Ctrl+O`, `Enter`) and exit (`Ctrl+X`).
@@ -160,15 +160,15 @@ sudo reboot
 
 ## 3. Hardware Wiring Checklist
 
-All components interface with the Raspberry Pi 5 without pin conflicts, leaving the entire **`SPI0` bus (`Pins 19–26` / `GPIO 7–11`)** plus `GPIO 24 / 25` (`Pins 18 / 22`) 100% free for future SPI peripherals:
+All components interface with the Raspberry Pi 5 without pin conflicts (`I2C1` is remapped to **`GPIO 10/11` / `Pins 19 & 23`** via `dtoverlay=i2c1-pi5,pins_10_11,baudrate=100000` to stay isolated from the Waveshare LC29H HAT's I2C lines on Pins 3 & 5; `SPI1` remains 100% free on Pins 35, 36, 38, 40):
 
 ```text
 Raspberry Pi 5 Pinout Allocation:
-  - I2C (IMU + INA219): Pins 1 (3.3V), 3 (SDA/GPIO 2), 5 (SCL/GPIO 3), 9 (GND) [INT/RST left NC]
-  - UART (GPS HAT):     Pins 8 (TXD0/GPIO 14), 10 (RXD0/GPIO 15) -> /dev/ttyAMA0 [Pin 7 GPS PPS, Pin 12 Reset]
-  - SPI0 (Future Bus):  Pins 19 (MOSI/GPIO 10), 21 (MISO/GPIO 9), 23 (SCLK/GPIO 11), 24 (CE0/GPIO 8), 26 (CE1/GPIO 7) [100% FREE]
-  - Motors (2x3 Group): Pins 29 (DIR1/GPIO 5), 31 (DIR2/GPIO 6), 32 (PWM1/GPIO 12), 33 (PWM2/GPIO 13), 30/34 (GND)
-  - LiDAR (USB):        USB 3.0 / USB 2.0 Port -> /dev/ydlidar
+  - I2C1 (IMU + INA219): Pins 1/17 (3.3V), 19 (SDA1/GPIO 10), 23 (SCL1/GPIO 11), 9/25 (GND) [INT/RST left NC; /dev/i2c-1]
+  - UART (GPS HAT):      Pins 8 (TXD0/GPIO 14), 10 (RXD0/GPIO 15) -> /dev/ttyAMA0 [Pin 7 GPS PPS, Pin 12 Reset]
+  - Motors (2x3 Group):  Pins 29 (DIR1/GPIO 5), 31 (DIR2/GPIO 6), 32 (PWM1/GPIO 12), 33 (PWM2/GPIO 13), 30/34 (GND)
+  - SPI1 (Spare Bus):    Pins 35 (MISO/GPIO 19), 38 (MOSI/GPIO 20), 40 (SCLK/GPIO 21), 36 (CS0/GPIO 16) [100% FREE]
+  - LiDAR (USB):         USB 3.0 / USB 2.0 Port -> /dev/ydlidar
 ```
 
 ### A. Cytron MDD10 Rev 2.0 (Dual Motor Controller — Grouped on Pins 29–34)
@@ -195,14 +195,17 @@ All 5 wires for the Cytron MDD10 (`DIR1`, `DIR2`, `PWM1`, `PWM2`, and `GND`) sit
 > [!CAUTION]
 > **Common Ground**: Always connect the Raspberry Pi 5 GND pin (`Pin 30` or `Pin 34`) to the Cytron MDD10 GND pin. Never connect battery voltage directly to Raspberry Pi GPIO pins!
 
-### B. MikroE BNO080 / BNO085 Click IMU (I2C Mode - 4 Wires Only)
+### B. MikroE BNO080 / BNO085 Click IMU (I2C1 Mode on Pins 19 & 23 — 4 Wires Only)
 
 | MikroE Click Pin | Position on Click | Raspberry Pi 5 Pin | Function | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| **3V3** | Left (Pin 7) | **Pin 1** | **3.3V Power** | Clean 3.3V logic supply |
-| **GND** | Left (Pin 8) or Right (Pin 16) | **Pin 9** | **Ground** | Common system ground |
-| **SDA** | Right (Pin 14) | **Pin 3** | **GPIO 2 (SDA)** | I2C Data line (shared with INA219) |
-| **SCL** | Right (Pin 13) | **Pin 5** | **GPIO 3 (SCL)** | I2C Clock line (shared with INA219) |
+| **3V3** | Left (Pin 7) | **Pin 1** (or Pin 17) | **3.3V Power** | Clean 3.3V logic supply |
+| **GND** | Left (Pin 8) or Right (Pin 16) | **Pin 9** (or Pin 25) | **Ground** | Common system ground |
+| **SDA** | Right (Pin 14) | **Pin 19** | **GPIO 10 (SDA1)** | `/dev/i2c-1` Data via `i2c1-pi5,pins_10_11` (shared with INA219) |
+| **SCL** | Right (Pin 13) | **Pin 23** | **GPIO 11 (SCL1)** | `/dev/i2c-1` Clock via `i2c1-pi5,pins_10_11` (shared with INA219) |
+
+> [!IMPORTANT]
+> **Pull-Up Resistors & Isolation on GPIO 10 / 11:** Unlike Pins 3 & 5 (`GPIO 2/3`), Pins 19 & 23 (`GPIO 10/11`) are completely isolated from the Waveshare LC29H(DA) GPS HAT's onboard I2C level-shifter and have no Pi 5 PCB `1.8 kΩ` pull-ups. Together, the MikroE BNO08x Click (`2.2 kΩ`) and CJMCU-219 (`10 kΩ`) provide an ideal `~1.8 kΩ` effective pull-up to 3.3 V (keep `dtparam=spi=on` disabled in `/boot/firmware/config.txt`).
 
 > [!NOTE]
 > **Why `INT` and `RST` are NOT Connected (4 Wires Total)**:
@@ -218,9 +221,9 @@ All 5 wires for the Cytron MDD10 (`DIR1`, `DIR2`, `PWM1`, `PWM2`, and `GND`) sit
 - Yellow Jumper Cap: **Position B** (connects HAT UART to GPIO 14/15 -> `/dev/ttyAMA0`).
 - For full NTRIP RTK configuration, see [GPS/RTK Setup Guide](GPS_RTK_SETUP.md).
 
-### D. CJMCU-219 / INA219 I2C Battery Voltage Monitor (0-RAM Integration)
+### D. CJMCU-219 / INA219 I2C Battery Voltage Monitor (`system_info_node`)
 
-The INA219 is used in **pure voltmeter mode** to measure the robot's battery voltage ($0\text{--}26\text{ V}$) without launching an extra process by sharing the I2C bus with the BNO08x IMU in `bno08x_node`.
+The INA219 is used in **pure voltmeter mode** to measure the robot's battery voltage ($0\text{--}26\text{ V}$) on `/dev/i2c-1` alongside the BNO08x IMU (coordinated via cross-process `flock` in `i2c_bus_guard.py`) and is published at 1 Hz by `system_info_node`.
 
 > [!CAUTION]
 > # ⚠️ CRITICAL DANGER: DO NOT CONNECT `VIN-` TO BATTERY NEGATIVE (–)!
@@ -246,9 +249,9 @@ The INA219 is used in **pure voltmeter mode** to measure the robot's battery vol
 | CJMCU-219 Pin | Raspberry Pi 5 Pin | Function | Notes |
 | :--- | :--- | :--- | :--- |
 | **VCC** | **Pin 1** (or Pin 17) | **3.3V Power** | Always use 3.3V rail to protect RPi 5 3.3V GPIO logic |
-| **GND** | **Pin 9** (or any GND) | **Common Ground** | Shared system ground with robot and battery (Battery Negative connects here!) |
-| **SDA** | **Pin 3** (GPIO 2) | **I2C1 SDA** | Shared line with BNO08x IMU SDA |
-| **SCL** | **Pin 5** (GPIO 3) | **I2C1 SCL** | Shared line with BNO08x IMU SCL |
+| **GND** | **Pin 9** (or Pin 25 / any GND) | **Common Ground** | Shared system ground with robot and battery (Battery Negative connects here!) |
+| **SDA** | **Pin 19** (GPIO 10) | **I2C1 SDA1** | Shared line with BNO08x IMU SDA (`dtoverlay=i2c1-pi5,pins_10_11`) |
+| **SCL** | **Pin 23** (GPIO 11) | **I2C1 SCL1** | Shared line with BNO08x IMU SCL (`dtoverlay=i2c1-pi5,pins_10_11`) |
 
 #### 2. Battery Voltage Sense Connection (Single Thin Wire)
 

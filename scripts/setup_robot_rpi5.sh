@@ -363,9 +363,25 @@ if [ -f "$BOOT_CONFIG" ]; then
         if grep -qE '^\s*dtparam=i2c_arm=on' "$BOOT_CONFIG"; then
             sudo sed -i -E 's/^\s*dtparam=i2c_arm=on.*$/dtparam=i2c_arm=on,i2c_arm_baudrate=100000/' "$BOOT_CONFIG"
         else
-            echo "# Enable stable 100kHz I2C bus for BNO08x IMU & INA219 (avoids 400kHz SDA lockups near motor PWM)" | sudo tee -a "$BOOT_CONFIG" > /dev/null
+            echo "# Enable stable 100kHz I2C1 bus on GPIO 10 (Pin 19 SDA) & GPIO 11 (Pin 23 SCL) for BNO08x IMU & INA219" | sudo tee -a "$BOOT_CONFIG" > /dev/null
             echo "dtparam=i2c_arm=on,i2c_arm_baudrate=100000" | sudo tee -a "$BOOT_CONFIG" > /dev/null
         fi
+    fi
+
+    # Route Pi 5 hardware I2C1 (/dev/i2c-1) to alternate pins GPIO 10 (Pin 19 SDA1) & GPIO 11 (Pin 23 SCL1)
+    # Isolates IMU/INA219 from Waveshare LC29H GPS HAT's onboard I2C level-shifter on Pins 3 & 5.
+    if ! grep -qE '^\s*dtoverlay=i2c1-pi5,pins_10_11,baudrate=100000\b' "$BOOT_CONFIG"; then
+        if grep -qE '^\s*dtoverlay=i2c1-pi5' "$BOOT_CONFIG"; then
+            sudo sed -i -E 's/^\s*dtoverlay=i2c1-pi5.*$/dtoverlay=i2c1-pi5,pins_10_11,baudrate=100000/' "$BOOT_CONFIG"
+        else
+            echo "dtoverlay=i2c1-pi5,pins_10_11,baudrate=100000" | sudo tee -a "$BOOT_CONFIG" > /dev/null
+        fi
+    fi
+
+    # Disable SPI0 if enabled, because SPI0 MOSI/SCLK uses GPIO 10/11 and conflicts with i2c1-pi5,pins_10_11
+    if grep -qE '^\s*dtparam=spi=on\b' "$BOOT_CONFIG"; then
+        log_warning "Disabling dtparam=spi=on in $BOOT_CONFIG (SPI0 conflicts with I2C1 on GPIO 10/11)..."
+        sudo sed -i -E 's/^\s*(dtparam=spi=on.*)$/# \1 # disabled: GPIO 10\/11 remapped to i2c1-pi5/' "$BOOT_CONFIG"
     fi
 
     if ! grep -qE '^\s*enable_uart=1\b' "$BOOT_CONFIG"; then
@@ -393,6 +409,14 @@ if [ -f "$BOOT_CONFIG" ]; then
         BOOT_OK=1
         BOOT_ERRORS+=("dtparam=i2c_arm=on missing")
     fi
+    if ! grep -qE '^\s*dtoverlay=i2c1-pi5,pins_10_11' "$BOOT_CONFIG"; then
+        BOOT_OK=1
+        BOOT_ERRORS+=("dtoverlay=i2c1-pi5,pins_10_11 missing")
+    fi
+    if grep -qE '^\s*dtparam=spi=on\b' "$BOOT_CONFIG"; then
+        BOOT_OK=1
+        BOOT_ERRORS+=("dtparam=spi=on active (conflicts with I2C1 on GPIO 10/11)")
+    fi
     if ! grep -qE '^\s*dtparam=uart0=on\b' "$BOOT_CONFIG" || ! grep -qE '^\s*enable_uart=1\b' "$BOOT_CONFIG"; then
         BOOT_OK=1
         BOOT_ERRORS+=("enable_uart/dtparam=uart0=on missing")
@@ -403,7 +427,7 @@ if [ -f "$BOOT_CONFIG" ]; then
     fi
 
     if [ "$BOOT_OK" -eq 0 ]; then
-        BOOT_MSG="Verified usb_max_current_enable=1, 100kHz I2C, UART0, and clean $BOOT_CMDLINE."
+        BOOT_MSG="Verified usb_max_current_enable=1, 100kHz I2C1 on GPIO 10/11 (i2c1-pi5), UART0, and clean $BOOT_CMDLINE."
     else
         BOOT_MSG="Boot config issues: ${BOOT_ERRORS[*]}"
     fi

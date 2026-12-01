@@ -149,6 +149,8 @@ class BNO08xNode(Node):
 
         # --- Declare ROS 2 Parameters ---
         self.declare_parameter('i2c_address', 74)
+        self.declare_parameter('i2c_sda_gpio', 10)  # Pin 19 (SDA1 via dtoverlay=i2c1-pi5,pins_10_11)
+        self.declare_parameter('i2c_scl_gpio', 11)  # Pin 23 (SCL1 via dtoverlay=i2c1-pi5,pins_10_11)
         self.declare_parameter('reset_pin', -1)
         self.declare_parameter('frame_id', 'imu_link')
         self.declare_parameter('publish_rate_hz', 50.0)
@@ -160,6 +162,8 @@ class BNO08xNode(Node):
 
         # --- Read Parameters ---
         self.i2c_address = self.get_parameter('i2c_address').value
+        self.i2c_sda_gpio = int(self.get_parameter('i2c_sda_gpio').value)
+        self.i2c_scl_gpio = int(self.get_parameter('i2c_scl_gpio').value)
         self.reset_pin = int(self.get_parameter('reset_pin').value)
         self.frame_id = self.get_parameter('frame_id').value
         self.publish_rate_hz = float(self.get_parameter('publish_rate_hz').value)
@@ -281,13 +285,21 @@ class BNO08xNode(Node):
                 )
 
                 with i2c_bus_lock(1):
-                    # If SDA is stuck LOW (GPIO2=0), attempt non-reboot bus recovery before probing
-                    if read_i2c1_sda_level() == 0:
-                        self.get_logger().warn('I2C1 SDA is stuck LOW (GPIO2=0) — running automatic bus recovery...')
-                        ok_rec, rec_detail = recover_i2c1_bus(reset_pin=self.reset_pin)
+                    # If SDA is stuck LOW, attempt non-reboot bus recovery before probing
+                    if read_i2c1_sda_level(sda_gpio=self.i2c_sda_gpio) == 0:
+                        self.get_logger().warn(
+                            f'I2C1 SDA is stuck LOW (GPIO{self.i2c_sda_gpio}=0) — running automatic bus recovery...'
+                        )
+                        ok_rec, rec_detail = recover_i2c1_bus(
+                            reset_pin=self.reset_pin,
+                            sda_gpio=self.i2c_sda_gpio,
+                            scl_gpio=self.i2c_scl_gpio,
+                        )
                         self.get_logger().warn(f'I2C1 recovery result: {rec_detail} (ok={ok_rec})')
 
                     if self.i2c_bus is None:
+                        # Blinka maps (board.SCL, board.SDA) to Linux /dev/i2c-1 without re-muxing pins,
+                        # so Pi 5 dtoverlay=i2c1-pi5,pins_10_11 routes /dev/i2c-1 to GPIO 10/11 automatically.
                         self.i2c_bus = busio.I2C(board.SCL, board.SDA, frequency=100000)
 
                     self.sensor = ReliableBNO08X_I2C(self.i2c_bus, address=self.i2c_address)
@@ -335,8 +347,12 @@ class BNO08xNode(Node):
                 self.get_logger().error(f'BNO08x init attempt {init_attempt}/{max_init_attempts} failed: {e}')
                 if init_attempt < max_init_attempts:
                     with i2c_bus_lock(1):
-                        if read_i2c1_sda_level() == 0 or self.reset_pin >= 0:
-                            recover_i2c1_bus(reset_pin=self.reset_pin)
+                        if read_i2c1_sda_level(sda_gpio=self.i2c_sda_gpio) == 0 or self.reset_pin >= 0:
+                            recover_i2c1_bus(
+                                reset_pin=self.reset_pin,
+                                sda_gpio=self.i2c_sda_gpio,
+                                scl_gpio=self.i2c_scl_gpio,
+                            )
                     time.sleep(1.0)
 
         self.get_logger().error('❌ BNO08x hardware failed to initialize. Will retry automatically every 5s.')
@@ -458,7 +474,11 @@ class BNO08xNode(Node):
                         f'Repeated BNO08x I2C OSError ({e}) — attempting automatic I2C1 bus recovery & re-init...'
                     )
                     with i2c_bus_lock(1):
-                        ok_rec, rec_detail = recover_i2c1_bus(reset_pin=self.reset_pin)
+                        ok_rec, rec_detail = recover_i2c1_bus(
+                            reset_pin=self.reset_pin,
+                            sda_gpio=self.i2c_sda_gpio,
+                            scl_gpio=self.i2c_scl_gpio,
+                        )
                     self.get_logger().warn(f'I2C1 auto-recovery: {rec_detail} (ok={ok_rec})')
                     self.sensor = None
                     self._init_sensor()

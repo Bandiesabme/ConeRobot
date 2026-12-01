@@ -154,7 +154,7 @@ if missing_pkgs:
 
 
 # 2. Probe I2C Bus Devices
-print("\n[Step 2/4] Scanning I2C Bus 1 (Pins 3 & 5: GPIO 2 SDA, GPIO 3 SCL)...")
+print("\n[Step 2/4] Scanning I2C Bus 1 (Pins 19 & 23: GPIO 10 SDA, GPIO 11 SCL)...")
 detected_addrs = []
 try:
     bus = smbus.SMBus(1)
@@ -193,6 +193,7 @@ i2c = None
 sensor = None
 try:
     target_addr = 0x4B if (0x4B in detected_addrs and 0x4A not in detected_addrs) else 0x4A
+    # Blinka maps (board.SCL, board.SDA) to Linux /dev/i2c-1 (routed to GPIO 10/11 via i2c1-pi5,pins_10_11)
     i2c = busio.I2C(board.SCL, board.SDA, frequency=100000)
     print(f"  Connecting to BNO08x at I2C address 0x{target_addr:02X}...")
     sensor = ReliableBNO08X_I2C(i2c, address=target_addr, debug=debug_mode)
@@ -244,9 +245,10 @@ try:
 except Exception as e:
     print(f"\n❌ Failed to connect to BNO08x: {e}")
     print("\nTroubleshooting tips:")
-    print("1. Check wiring: SDA -> Pin 3 (GPIO 2), SCL -> Pin 5 (GPIO 3), 3.3V -> Pin 1, GND -> Pin 6.")
-    print("2. If the chip was recently running, power-cycle the robot (unplug LiPo / power cut) for a cold reset.")
-    print("3. Check /boot/firmware/config.txt to ensure 'dtparam=i2c_arm=on,i2c_arm_baudrate=100000' is set.")
+    print("1. Check wiring: SDA -> Pin 19 (GPIO 10), SCL -> Pin 23 (GPIO 11), 3.3V -> Pin 1/17, GND -> Pin 9/25.")
+    print("2. GPIO 10/11 rely on breakout pull-ups (BNO08x Click 2.2k || INA219 10k ~= 1.8k). Add 4.7k to 3.3V if solo board has none.")
+    print("3. Check /boot/firmware/config.txt has BOTH 'dtparam=i2c_arm=on,i2c_arm_baudrate=100000' and 'dtoverlay=i2c1-pi5,pins_10_11,baudrate=100000' (and SPI0 is NOT enabled).")
+    print("4. If the chip was recently running, power-cycle the robot (unplug LiPo / power cut) for a cold reset.")
     sys.exit(1)
 
 

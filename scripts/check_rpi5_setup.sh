@@ -231,6 +231,20 @@ if [ -r "$BOOT_CONFIG" ]; then
              "echo 'dtparam=i2c_arm=on,i2c_arm_baudrate=100000' | sudo tee -a ${BOOT_CONFIG} && sudo reboot"
     fi
 
+    if grep -qE '^\s*dtoverlay=i2c1-pi5,pins_10_11' "$BOOT_CONFIG"; then
+        pass "Pi 5 alternate I2C1 pins configured (dtoverlay=i2c1-pi5,pins_10_11 -> GPIO 10 SDA / Pin 19, GPIO 11 SCL / Pin 23)"
+    else
+        warn "dtoverlay=i2c1-pi5,pins_10_11 not set in ${BOOT_CONFIG} (I2C1 is still on default GPIO 2/3 Pins 3/5)" \
+             "echo 'dtoverlay=i2c1-pi5,pins_10_11,baudrate=100000' | sudo tee -a ${BOOT_CONFIG} && sudo reboot"
+    fi
+
+    if grep -qE '^\s*dtparam=spi=on\b' "$BOOT_CONFIG"; then
+        fail "dtparam=spi=on is active in ${BOOT_CONFIG} (SPI0 conflicts with I2C1 on GPIO 10/11!)" \
+             "Comment out dtparam=spi=on in ${BOOT_CONFIG} and reboot"
+    else
+        pass "SPI0 disabled (no pinmux conflict on GPIO 10/11)"
+    fi
+
     if grep -qE '^\s*dtparam=uart0=on\b' "$BOOT_CONFIG" && grep -qE '^\s*enable_uart=1\b' "$BOOT_CONFIG"; then
         pass "Hardware UART0 enabled (enable_uart=1 & dtparam=uart0=on)"
     else
@@ -655,7 +669,7 @@ if [ -f "${WORKSPACE_DIR}/install/setup.bash" ]; then
                 ros2 pkg prefix "$p" >/dev/null 2>&1 || missing="${missing} pkg:${p}"
             done
             execs=$(ros2 pkg executables cone_robot_control 2>/dev/null || true)
-            for node in mdd10_motor_controller bno08x_node lc29h_gps_node primitive_motion_controller; do
+            for node in mdd10_motor_controller bno08x_node lc29h_gps_node primitive_motion_controller system_info_node; do
                 echo "$execs" | grep -q "$node" || missing="${missing} node:${node}"
             done
             echo "$missing"
@@ -687,12 +701,12 @@ else
         if echo "$I2C_OUT" | grep -qiE '\b(4a|4b)\b'; then
             pass "I2C BNO08x IMU detected on /dev/i2c-1 (addr 0x4A/0x4B)"
         else
-            warn "I2C BNO08x IMU NOT detected at 0x4A/0x4B (check 3V3, GND, SDA Pin 3, SCL Pin 5)"
+            warn "I2C BNO08x IMU NOT detected at 0x4A/0x4B (check 3V3, GND, SDA Pin 19/GPIO 10, SCL Pin 23/GPIO 11, and pull-ups)"
         fi
         if echo "$I2C_OUT" | grep -qiE '\b40\b'; then
             pass "I2C INA219 Battery Monitor detected on /dev/i2c-1 (addr 0x40)"
         else
-            warn "I2C INA219 Battery Monitor NOT detected at 0x40 (check wiring if installed)"
+            warn "I2C INA219 Battery Monitor NOT detected at 0x40 (check Pin 19/23 I2C1 wiring if installed)"
         fi
     else
         warn "Skipping I2C bus scan (i2cdetect missing or /dev/i2c-1 inaccessible)"
