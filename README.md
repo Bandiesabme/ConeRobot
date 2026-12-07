@@ -18,6 +18,7 @@ The system uses a **Remote-Brain + Onboard State-Driven Motion Primitive Archite
 | 📡 **[GPS/RTK Setup Guide](documentation/GPS_RTK_SETUP.md)** | Waveshare LC29H(DA) Dual-band GPS/RTK setup, Pi 5 `/dev/ttyAMA0` serial config, NTRIP rover client, and ROS 2 `/fix` topic. |
 | 🏰 **[RTK Base Station Setup Guide](documentation/BASE_STATION_SETUP.md)** | Dedicated Raspberry Pi Zero RTK Base Station setup, LC29H(BS) UART configuration, and local NTRIP caster server. |
 | 🦊 **[Foxglove Telemetry Guide](documentation/FOXGLOVE_SETUP.md)** | Cross-platform WebSocket telemetry setup (`ws://<PI5_IP>:8765`) and live sensor visualization. |
+| 🖥️ **[Fleet Web Dashboard Guide](tools/fleet_dashboard/README.md)** | 13-robot live telemetry dashboard, 2D Cartesian Waypoint Planner, satellite map, LiDAR overlay, and GNSS/Wi-Fi diagnostics (0 MB extra RAM on Pi 5). |
 | 📦 **[Archive / Legacy Guides](documentation/archive/)** | Historical guides including WSL 2 setup (`documentation/archive/WSL2_SETUP.md`) and Wi-Fi hotspot setup (`documentation/archive/rpi_wifi_hotspot_guide.md`). |
 
 ---
@@ -87,6 +88,28 @@ ros2 launch cone_robot_control robot.launch.py robot_type:=gps
 # Option C: Launch LiDAR-Only Robot (Motors + IMU + YDLIDAR + rf2o Odom)
 ros2 launch cone_robot_control robot.launch.py robot_type:=lidar
 ```
+
+### On Your Laptop / Remote PC — Start the Fleet Web Dashboard (0 MB RAM on Pi):
+The dashboard uses only the Python standard library (no extra pip packages required) and auto-discovers online robots on port `8765` (Foxglove WebSocket):
+
+**Windows (PowerShell / CMD):**
+Double-click `tools/fleet_dashboard/run_dashboard.bat`, or run:
+```powershell
+cd tools/fleet_dashboard
+python app.py
+```
+
+**Linux / macOS:**
+```bash
+cd tools/fleet_dashboard
+python3 app.py
+```
+
+Then open in your browser:
+- **Fleet Monitoring Dashboard:** `http://localhost:8000`
+- **2D Waypoint Planner (Satellite + LiDAR):** `http://localhost:8000/waypoint.html`
+- **Phone / Tablet on same Wi-Fi:** `http://<LAPTOP_IP>:8000`
+- *(Remote access over Tailscale: add the Pi's `100.x.y.z` Tailscale IP into `"ip"` in [`tools/fleet_dashboard/fleet_config.json`](tools/fleet_dashboard/fleet_config.json) or via **Settings** in the browser.)*
 
 ### Safe CLI Motion & Waypoint Testing (`scripts/test_action_motion.py` & `scripts/test_waypoint_navigation.py`):
 ```bash
