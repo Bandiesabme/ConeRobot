@@ -81,7 +81,7 @@ function createEmptyRobotTelemetry(id) {
       last_heading_topic_time: 0
     },
     motion: { state: 'Offline', step_progress: '--' },
-    health: { cpu_temp: '--', cpu_load: '--', cpu_percent: '--', ram_mb: '--', battery_v: '--' },
+    health: { cpu_temp: '--', cpu_load: '--', cpu_percent: '--', ram_mb: '--', battery_v: '--', battery_current_a: null, battery_power_w: null, battery_power_str: '--' },
     wifi: {
       present: false,
       iface: null,

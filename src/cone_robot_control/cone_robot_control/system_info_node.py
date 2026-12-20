@@ -112,13 +112,15 @@ class SystemInfoNode(Node):
         self.declare_parameter('publish_rate_hz', 0.5)
         rate_hz = max(0.1, min(2.0, float(self.get_parameter('publish_rate_hz').value)))
 
-        # --- INA219 Voltage-Only LiPo Battery Monitor Parameters ---
+        # --- INA219 LiPo Battery Voltage, Current & Power Monitor Parameters ---
         self.declare_parameter('enable_battery_monitor', True)
         self.declare_parameter('battery_i2c_bus', 1)
         self.declare_parameter('battery_i2c_address', 64)       # 0x40 default (CJMCU-219 / INA219)
         self.declare_parameter('battery_publish_rate_hz', 1.0)
         self.declare_parameter('battery_cell_count', 3)         # 3S LiPo
         self.declare_parameter('battery_ema_alpha', 0.15)       # ~10-12s EMA smoothing at 1 Hz
+        self.declare_parameter('battery_shunt_ohms', 0.1)       # Stock CJMCU-219 R100 shunt (0.1 Ohm)
+        self.declare_parameter('battery_current_ema_alpha', 0.30)  # Faster smoothing for Pi power draw
         self.declare_parameter('battery_min_v', 10.5)           # 3.50V/cell cutoff (0%)
         self.declare_parameter('battery_max_v', 12.6)           # 4.20V/cell full (100%)
         self.declare_parameter('battery_low_warn_v', 11.2)      # ~20% resting 3S LiPo warning
@@ -130,6 +132,10 @@ class SystemInfoNode(Node):
         self.battery_publish_rate_hz = max(0.1, float(self.get_parameter('battery_publish_rate_hz').value))
         self.battery_cell_count = max(1, int(self.get_parameter('battery_cell_count').value))
         self.battery_ema_alpha = max(0.02, min(1.0, float(self.get_parameter('battery_ema_alpha').value)))
+        self.battery_shunt_ohms = max(0.001, float(self.get_parameter('battery_shunt_ohms').value))
+        self.battery_current_ema_alpha = max(
+            0.02, min(1.0, float(self.get_parameter('battery_current_ema_alpha').value))
+        )
         self.battery_min_v = float(self.get_parameter('battery_min_v').value)
         self.battery_max_v = float(self.get_parameter('battery_max_v').value)
         self.battery_low_warn_v = float(self.get_parameter('battery_low_warn_v').value)
@@ -152,9 +158,12 @@ class SystemInfoNode(Node):
         self._iface_meta_cache: dict = {}
         self._last_valid_rssi: dict = {}
 
-        # INA219 SMBus handle & smoothed LiPo voltage state
+        # INA219 SMBus handle & smoothed LiPo voltage/current/power state
         self.smbus_bus = None
+        self._ina219_configured: bool = False
         self._battery_smoothed_v: Optional[float] = None
+        self._battery_smoothed_a: Optional[float] = None
+        self._battery_last_power_w: Optional[float] = None
         self._battery_last_pct: Optional[float] = None
         self._last_battery_warn_time: float = 0.0
         self._battery_err_logged: bool = False
@@ -193,22 +202,41 @@ class SystemInfoNode(Node):
             self.smbus_bus = None
             self.get_logger().warn(f"Could not open /dev/i2c-{self.battery_i2c_bus} for INA219: {e}")
 
-    def _read_ina219_bus_voltage(self) -> Optional[float]:
-        """Reads INA219 Reg 0x02 (Bus Voltage, 4 mV LSB, voltage-only) under shared I2C flock."""
+    def _read_ina219_readings(self) -> Optional[tuple]:
+        """Reads INA219 Reg 0x02 (Bus Voltage, 4 mV LSB) and Reg 0x01 (Shunt Voltage, 10 µV LSB) under I2C flock."""
         if self.smbus_bus is None:
             return None
         try:
             with i2c_bus_lock(self.battery_i2c_bus):
-                raw = self.smbus_bus.read_word_data(self.battery_i2c_address, 0x02)
+                # Enable 128-sample hardware ADC averaging (0x3FFF: 32V FSR, ±320mV shunt, 128x avg, continuous)
+                if not self._ina219_configured:
+                    try:
+                        self.smbus_bus.write_word_data(
+                            self.battery_i2c_address, 0x00, ((0x3F) | (0xFF << 8))
+                        )
+                        self._ina219_configured = True
+                    except Exception:
+                        pass
+
+                raw_v = self.smbus_bus.read_word_data(self.battery_i2c_address, 0x02)
+                raw_s = self.smbus_bus.read_word_data(self.battery_i2c_address, 0x01)
+
             # INA219 sends big-endian; SMBus read_word_data returns little-endian
-            raw_swapped = ((raw & 0xFF) << 8) | (raw >> 8)
-            raw_bits = (raw_swapped >> 3) & 0x1FFF
+            raw_v_swapped = ((raw_v & 0xFF) << 8) | (raw_v >> 8)
+            raw_bits = (raw_v_swapped >> 3) & 0x1FFF
             voltage_v = raw_bits * 0.004
+
+            raw_s_swapped = ((raw_s & 0xFF) << 8) | (raw_s >> 8)
+            if raw_s_swapped >= 32768:
+                raw_s_swapped -= 65536
+            shunt_v = raw_s_swapped * 1e-5  # 10 µV LSB
+            current_a = shunt_v / self.battery_shunt_ohms
+
             self._battery_err_logged = False
             # Reject clearly disconnected / bogus readings (< 1.0 V or > 26.0 V)
             if voltage_v < 1.0 or voltage_v > 26.0:
                 return None
-            return voltage_v
+            return (voltage_v, current_a)
         except Exception as e:
             if not self._battery_err_logged:
                 self._battery_err_logged = True
@@ -219,13 +247,14 @@ class SystemInfoNode(Node):
             return None
 
     def _publish_battery_data(self) -> None:
-        """1 Hz timer reading INA219 voltage, applying EMA smoothing + LiPo LUT, publishing /battery_state."""
+        """1 Hz timer reading INA219 voltage & shunt current, applying EMA smoothing + LiPo LUT, publishing /battery_state."""
         if not self.enable_battery_monitor or self.battery_pub is None or self.smbus_bus is None:
             return
 
-        raw_v = self._read_ina219_bus_voltage()
-        if raw_v is None:
+        readings = self._read_ina219_readings()
+        if readings is None:
             return
+        raw_v, raw_a = readings
 
         # Exponential Moving Average smooths brief motor load voltage sag without lag on steady drain
         if self._battery_smoothed_v is None:
@@ -234,9 +263,18 @@ class SystemInfoNode(Node):
             a = self.battery_ema_alpha
             self._battery_smoothed_v = a * raw_v + (1.0 - a) * self._battery_smoothed_v
 
+        if self._battery_smoothed_a is None:
+            self._battery_smoothed_a = raw_a
+        else:
+            ca = self.battery_current_ema_alpha
+            self._battery_smoothed_a = ca * raw_a + (1.0 - ca) * self._battery_smoothed_a
+
         v_filt = self._battery_smoothed_v
+        i_filt = self._battery_smoothed_a
+        power_w = v_filt * abs(i_filt)
         soc_pct = lipo_voltage_to_soc_pct(v_filt, self.battery_cell_count)
         self._battery_last_pct = soc_pct
+        self._battery_last_power_w = power_w
 
         msg = BatteryState()
         msg.header.stamp = self.get_clock().now().to_msg()
@@ -245,7 +283,7 @@ class SystemInfoNode(Node):
         msg.power_supply_technology = BatteryState.POWER_SUPPLY_TECHNOLOGY_LIPO
         msg.power_supply_status = BatteryState.POWER_SUPPLY_STATUS_DISCHARGING
         msg.voltage = float(round(v_filt, 2))
-        msg.current = float('nan')  # Voltage-only wiring (current not measured)
+        msg.current = float(round(i_filt, 3))
         msg.percentage = float(round(soc_pct / 100.0, 3))
 
         if v_filt <= self.battery_min_v:
@@ -521,6 +559,8 @@ class SystemInfoNode(Node):
                 "cpu_temp": f"{temp_c:.1f} °C" if temp_c is not None else "N/A",
                 "uptime_s": uptime_s,
                 "battery_v": round(self._battery_smoothed_v, 2) if self._battery_smoothed_v is not None else None,
+                "battery_current_a": round(self._battery_smoothed_a, 3) if self._battery_smoothed_a is not None else None,
+                "battery_power_w": round(self._battery_last_power_w, 2) if self._battery_last_power_w is not None else None,
                 "battery_pct": round(self._battery_last_pct, 1) if self._battery_last_pct is not None else None,
                 "wifi_iface": wifi["iface"],
                 "wifi_driver": wifi["driver"],

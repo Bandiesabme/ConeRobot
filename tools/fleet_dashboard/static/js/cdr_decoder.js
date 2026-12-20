@@ -188,6 +188,27 @@ function applyRobotSystemInfo(r, info) {
     r.health.cpu_temp = `${Number(info.cpu_temp_c).toFixed(1)} °C`;
   }
 
+  // INA219 Pi-side Current & Power (from /robot/system_info)
+  if (info.battery_current_a !== null && info.battery_current_a !== undefined && !isNaN(Number(info.battery_current_a))) {
+    const absA = Math.abs(Number(info.battery_current_a));
+    if (absA >= 0.02) {
+      r.health.battery_current_a = absA;
+      const pW = (info.battery_power_w !== null && info.battery_power_w !== undefined && !isNaN(Number(info.battery_power_w)))
+        ? Math.abs(Number(info.battery_power_w))
+        : (info.battery_v ? Number(info.battery_v) * absA : null);
+      if (pW !== null && !isNaN(pW)) {
+        r.health.battery_power_w = pW;
+        r.health.battery_power_str = `${pW.toFixed(1)}W (${absA.toFixed(2)}A)`;
+      } else {
+        r.health.battery_power_str = `${absA.toFixed(2)}A`;
+      }
+    } else {
+      r.health.battery_current_a = null;
+      r.health.battery_power_w = null;
+      r.health.battery_power_str = '--';
+    }
+  }
+
   // Wi-Fi Signal Strength & Network Link Stats
   const hasWifiPayload =
     info.wifi_iface !== undefined ||
@@ -803,6 +824,7 @@ function handleBinaryFoxgloveMessage(robotId, buffer, subIdToTopic, channelIdToT
       // 8. sensor_msgs/msg/BatteryState (/battery_state)
       else if (topic === configuredTopics.battery || topic === '/battery_state' || (topic && (topic.includes('battery') || topic.endsWith('/battery_state')))) {
         let volt = null;
+        let curr = null;
         let pct = null;
 
         let bPtr = ptr + 8;
@@ -816,6 +838,10 @@ function handleBinaryFoxgloveMessage(robotId, buffer, subIdToTopic, channelIdToT
               const vCand = view.getFloat32(bPtr, true);
               if (!isNaN(vCand) && vCand >= 3.0 && vCand <= 36.0) {
                 volt = vCand;
+                const cCand = view.getFloat32(bPtr + 8, true);
+                if (!isNaN(cCand) && Math.abs(cCand) <= 20.0) {
+                  curr = cCand;
+                }
                 const pCand = view.getFloat32(bPtr + 24, true);
                 if (!isNaN(pCand) && pCand >= 0.0 && pCand <= 100.0) {
                   pct = pCand;
@@ -830,6 +856,10 @@ function handleBinaryFoxgloveMessage(robotId, buffer, subIdToTopic, channelIdToT
             const vCand = view.getFloat32(offset, true);
             if (!isNaN(vCand) && vCand >= 5.0 && vCand <= 30.0) {
               volt = vCand;
+              const cCand = view.getFloat32(offset + 8, true);
+              if (!isNaN(cCand) && Math.abs(cCand) <= 20.0) {
+                curr = cCand;
+              }
               const pCand = view.getFloat32(offset + 24, true);
               if (!isNaN(pCand) && pCand >= 0.0 && pCand <= 100.0) {
                 pct = pCand;
@@ -857,8 +887,19 @@ function handleBinaryFoxgloveMessage(robotId, buffer, subIdToTopic, channelIdToT
           }
           const prevBatt = r.health.battery_v;
           r.health.battery_v = pctVal !== null ? `${vFormatted}V (${pctVal}%)` : `${vFormatted}V`;
+          if (curr !== null && !isNaN(curr) && Math.abs(curr) >= 0.02) {
+            const absA = Math.abs(curr);
+            const pW = volt * absA;
+            r.health.battery_current_a = absA;
+            r.health.battery_power_w = pW;
+            r.health.battery_power_str = `${pW.toFixed(1)}W (${absA.toFixed(2)}A)`;
+          } else if (curr !== null) {
+            r.health.battery_current_a = null;
+            r.health.battery_power_w = null;
+            r.health.battery_power_str = '--';
+          }
           if (prevBatt !== r.health.battery_v) {
-            logDebug(`🔋 [Robot ${robotId}] Battery: ${r.health.battery_v}`, 'topic');
+            logDebug(`🔋 [Robot ${robotId}] Battery: ${r.health.battery_v}${r.health.battery_power_str !== '--' ? ' • ' + r.health.battery_power_str : ''}`, 'topic');
           }
         }
       }
@@ -1069,12 +1110,26 @@ function handleParsedRobotMessage(robotId, topic, data) {
   // 7. Battery State (/battery_state)
   if (topic === configuredTopics.battery || topic === '/battery_state' || (topic && (topic.includes('battery') || topic.endsWith('/battery_state')))) {
     if (data.voltage !== undefined) {
-      const v = Number(data.voltage).toFixed(1);
+      const voltNum = Number(data.voltage);
+      const v = voltNum.toFixed(1);
       const pct = (data.percentage !== undefined && data.percentage !== null && !isNaN(data.percentage))
         ? Math.round(Number(data.percentage) * (data.percentage <= 1.0 ? 100 : 1))
         : null;
       const prevBatt = r.health.battery_v;
       r.health.battery_v = pct !== null ? `${v}V (${pct}%)` : `${v}V`;
+      if (data.current !== undefined && data.current !== null && !isNaN(Number(data.current))) {
+        const absA = Math.abs(Number(data.current));
+        if (absA >= 0.02) {
+          const pW = voltNum * absA;
+          r.health.battery_current_a = absA;
+          r.health.battery_power_w = pW;
+          r.health.battery_power_str = `${pW.toFixed(1)}W (${absA.toFixed(2)}A)`;
+        } else {
+          r.health.battery_current_a = null;
+          r.health.battery_power_w = null;
+          r.health.battery_power_str = '--';
+        }
+      }
       if (prevBatt !== r.health.battery_v) {
         logDebug(`🔋 [Robot ${robotId}] Battery (JSON): ${r.health.battery_v}`, 'topic');
       }

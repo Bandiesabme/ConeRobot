@@ -95,6 +95,8 @@ system_info_node:
     battery_publish_rate_hz: 1.0      # 1 Hz /battery_state publication
     battery_cell_count: 3             # 3S LiPo (uses 21-point real LiPo SoC curve)
     battery_ema_alpha: 0.15           # ~10-12s EMA smoothing to filter motor load sag
+    battery_shunt_ohms: 0.1           # Stock CJMCU-219 R100 shunt resistor (Ohms)
+    battery_current_ema_alpha: 0.30   # Responsive EMA smoothing for Pi-side current & power
     battery_min_v: 10.5               # 3S LiPo cutoff voltage (3.50V / cell -> 0%)
     battery_max_v: 12.6               # 3S LiPo full voltage (4.20V / cell -> 100%)
     battery_low_warn_v: 11.2          # ~20% resting 3S LiPo warning threshold

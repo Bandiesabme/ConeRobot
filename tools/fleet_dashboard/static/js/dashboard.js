@@ -231,7 +231,10 @@ function renderUIUpdates() {
       const battEl = document.getElementById(`r${i}-battery`);
       if (battEl) {
         if (r.health.battery_v && r.health.battery_v !== '--') {
-          battEl.innerText = r.health.battery_v;
+          const pwrSnippet = (r.health.battery_power_w !== null && r.health.battery_power_w !== undefined)
+            ? ` • ${r.health.battery_power_w.toFixed(1)}W`
+            : '';
+          battEl.innerText = `${r.health.battery_v}${pwrSnippet}`;
           battEl.style.color = '#10b981';
         } else if (r.health.cpu_temp !== '--' && r.health.cpu_load && r.health.cpu_load !== '--') {
           battEl.innerText = `${r.health.cpu_temp} (${r.health.cpu_load})`;
@@ -648,6 +651,13 @@ function updateModalContent(r) {
   if (battModalEl) {
     battModalEl.innerText = (r.health.battery_v && r.health.battery_v !== '--') ? r.health.battery_v : 'No Sensor';
     battModalEl.style.color = (r.health.battery_v && r.health.battery_v !== '--') ? '#10b981' : 'var(--text-muted)';
+  }
+
+  const powerModalEl = document.getElementById('modal-power');
+  if (powerModalEl) {
+    const hasPower = r.health.battery_power_str && r.health.battery_power_str !== '--';
+    powerModalEl.innerText = hasPower ? r.health.battery_power_str : (r.health.battery_v && r.health.battery_v !== '--' ? 'Voltage Only' : '--');
+    powerModalEl.style.color = hasPower ? '#38bdf8' : 'var(--text-muted)';
   }
 
   const hasLat = (r.gps.lat !== null && r.gps.lat !== undefined && !isNaN(r.gps.lat));
