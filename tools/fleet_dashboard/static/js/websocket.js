@@ -2,6 +2,47 @@
    ConeRobot Fleet Dashboard - Module 5: Fleet Discovery & Foxglove WebSocket
    ========================================================================== */
 
+// Foxglove Client Publish Channel IDs (Dashboard -> Robot)
+const DASHBOARD_CLIENT_CHANNELS = {
+  POWER_CMD: 101
+};
+
+function encodeStringCDR(channelId, text) {
+  const utf8 = new TextEncoder().encode(String(text || ''));
+  const strLen = utf8.length + 1; // ROS 2 CDR string length includes null terminator
+  // 1B op(1) + 4B channelId + 4B CDR LE header + 4B uint32 length + utf8 bytes + 1B null
+  const buf = new ArrayBuffer(14 + utf8.length);
+  const view = new DataView(buf);
+  view.setUint8(0, 1); // Foxglove Client Publish opcode
+  view.setUint32(1, channelId, true);
+  // CDR Little-Endian encapsulation header
+  view.setUint8(5, 0x00);
+  view.setUint8(6, 0x01);
+  view.setUint8(7, 0x00);
+  view.setUint8(8, 0x00);
+  view.setUint32(9, strLen, true);
+  const out = new Uint8Array(buf);
+  out.set(utf8, 13);
+  out[13 + utf8.length] = 0x00;
+  return buf;
+}
+
+function sendRobotPowerCommand(robotId, command) {
+  const ws = activeWebSockets[robotId];
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    logDebug(`⚠️ [Robot ${robotId}] Cannot send '${command}': WebSocket not connected.`, 'warn');
+    return false;
+  }
+  try {
+    ws.send(encodeStringCDR(DASHBOARD_CLIENT_CHANNELS.POWER_CMD, command));
+    logDebug(`⚡ [Robot ${robotId}] Sent /robot/power_cmd = "${command}"`, 'warn');
+    return true;
+  } catch (e) {
+    logDebug(`❌ [Robot ${robotId}] Failed to send power command: ${e}`, 'error');
+    return false;
+  }
+}
+
 async function startDiscoveryLoop() {
   logDebug('Discovery engine started. Fetching discovered fleet...', 'info');
 
@@ -122,6 +163,21 @@ function connectToRobotWebSocket(robotId, ip, port) {
       ws.send(JSON.stringify({
         op: "clientInfo",
         name: "ConeRobotFleetDashboard"
+      }));
+    } catch (e) {}
+
+    // Advertise client publish channel for remote Pi power control (/robot/power_cmd)
+    try {
+      ws.send(JSON.stringify({
+        op: "advertise",
+        channels: [
+          {
+            id: DASHBOARD_CLIENT_CHANNELS.POWER_CMD,
+            topic: "/robot/power_cmd",
+            encoding: "cdr",
+            schemaName: "std_msgs/msg/String"
+          }
+        ]
       }));
     } catch (e) {}
   };

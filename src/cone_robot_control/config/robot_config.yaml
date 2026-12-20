@@ -101,3 +101,4 @@ system_info_node:
     battery_max_v: 12.6               # 3S LiPo full voltage (4.20V / cell -> 100%)
     battery_low_warn_v: 11.2          # ~20% resting 3S LiPo warning threshold
     battery_frame_id: "base_link"
+    enable_remote_power_cmd: true     # Allow Fleet Dashboard shutdown/reboot via /robot/power_cmd

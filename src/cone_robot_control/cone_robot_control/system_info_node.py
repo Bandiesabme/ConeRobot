@@ -26,10 +26,13 @@ Publishes:
 
 import json
 import os
+import subprocess
+import threading
 import time
 from typing import Optional, Tuple
 
 import rclpy
+from geometry_msgs.msg import Twist
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from sensor_msgs.msg import BatteryState
@@ -141,11 +144,22 @@ class SystemInfoNode(Node):
         self.battery_low_warn_v = float(self.get_parameter('battery_low_warn_v').value)
         self.battery_frame_id = str(self.get_parameter('battery_frame_id').value)
 
-        # --- Publishers ---
+        # --- Remote Power Control Parameters (/robot/power_cmd) ---
+        self.declare_parameter('enable_remote_power_cmd', True)
+        self.enable_remote_power_cmd = bool(self.get_parameter('enable_remote_power_cmd').value)
+
+        # --- Publishers & Subscribers ---
         self.pub = self.create_publisher(String, '/robot/system_info', 10)
+        self.cmd_vel_pub = self.create_publisher(Twist, '/cmd_vel', 10)
         self.battery_pub = (
             self.create_publisher(BatteryState, '/battery_state', 10)
             if self.enable_battery_monitor
+            else None
+        )
+        self._power_action_triggered: bool = False
+        self.power_cmd_sub = (
+            self.create_subscription(String, '/robot/power_cmd', self._power_cmd_callback, 10)
+            if self.enable_remote_power_cmd
             else None
         )
 
@@ -178,7 +192,65 @@ class SystemInfoNode(Node):
         self.timer = self.create_timer(1.0 / rate_hz, self._publish_system_info)
         self.get_logger().info(
             f"System Info Node started (/robot/system_info @ {rate_hz:.2f} Hz, "
-            f"INA219 battery={'ON' if self.enable_battery_monitor else 'OFF'})"
+            f"INA219 battery={'ON' if self.enable_battery_monitor else 'OFF'}, "
+            f"remote_power={'ON' if self.enable_remote_power_cmd else 'OFF'})"
+        )
+
+    # --------------------------------------------------------------------------
+    # Remote Power Control (/robot/power_cmd: "shutdown" | "reboot")
+    # --------------------------------------------------------------------------
+    def _power_cmd_callback(self, msg: String) -> None:
+        """Handles remote shutdown/reboot commands from the Fleet Dashboard."""
+        cmd = (msg.data or '').strip().lower()
+        if cmd not in ('shutdown', 'poweroff', 'reboot'):
+            self.get_logger().warn(f"Ignoring unknown /robot/power_cmd value: '{msg.data}'")
+            return
+        if self._power_action_triggered:
+            return
+        self._power_action_triggered = True
+
+        # Immediately zero motors before powering down
+        try:
+            stop_msg = Twist()
+            for _ in range(3):
+                self.cmd_vel_pub.publish(stop_msg)
+        except Exception:
+            pass
+
+        action = 'reboot' if cmd == 'reboot' else 'shutdown'
+        self.get_logger().warn(
+            f"⚡ Remote power command '{action}' received — motors halted, executing in 1.0s..."
+        )
+        threading.Thread(
+            target=self._execute_power_action,
+            args=(action,),
+            daemon=True,
+        ).start()
+
+    def _execute_power_action(self, action: str) -> None:
+        time.sleep(1.0)
+        candidates = (
+            [['sudo', '-n', 'reboot'], ['systemctl', 'reboot']]
+            if action == 'reboot'
+            else [['sudo', '-n', 'shutdown', '-h', 'now'], ['systemctl', 'poweroff']]
+        )
+        errors = []
+        for argv in candidates:
+            try:
+                res = subprocess.run(argv, capture_output=True, text=True, timeout=5)
+                if res.returncode == 0:
+                    return
+                err_txt = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+                errors.append(f"{' '.join(argv)}: {err_txt}")
+            except Exception as e:
+                errors.append(f"{' '.join(argv)}: {e}")
+
+        self._power_action_triggered = False
+        self.get_logger().error(
+            f"Remote {action} failed ({'; '.join(errors)}). "
+            "Configure passwordless sudo on the Pi: "
+            "echo \"$USER ALL=(ALL) NOPASSWD: /usr/sbin/shutdown, /usr/sbin/reboot, /usr/sbin/poweroff\" "
+            "| sudo tee /etc/sudoers.d/conerobot-power"
         )
 
     # --------------------------------------------------------------------------

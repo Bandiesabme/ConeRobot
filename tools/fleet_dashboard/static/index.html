@@ -388,6 +388,20 @@
               <div><span>Turn Progress:</span> <strong id="modal-turn-progress">0° / 0°</strong></div>
             </div>
           </div>
+
+          <!-- Remote Raspberry Pi 5 Power Control -->
+          <div class="step-status-card" style="margin-top: 14px; border-color: rgba(239, 68, 68, 0.3);">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;">
+              <div>
+                <h4 style="margin: 0 0 4px 0;">⚡ Raspberry Pi Power Control</h4>
+                <div id="modal-power-cmd-status" style="font-size: 0.78rem; color: var(--text-muted);">Halts motors cleanly before powering off (/robot/power_cmd)</div>
+              </div>
+              <div style="display: flex; align-items: center; gap: 8px;">
+                <button type="button" id="btn-modal-reboot" style="padding: 7px 12px; border-radius: 7px; border: 1px solid rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.14); color: #fbbf24; font-weight: 600; font-size: 0.82rem; cursor: pointer;">↻ Reboot Pi</button>
+                <button type="button" id="btn-modal-shutdown" style="padding: 7px 14px; border-radius: 7px; border: 1px solid rgba(239, 68, 68, 0.55); background: rgba(239, 68, 68, 0.2); color: #f87171; font-weight: 700; font-size: 0.82rem; cursor: pointer;">⏻ Shutdown Pi</button>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     </div>

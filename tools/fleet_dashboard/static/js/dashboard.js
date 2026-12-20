@@ -547,6 +547,12 @@ function openRobotDetailModal(robotId) {
     }
   }
 
+  const pwrCmdStatus = document.getElementById('modal-power-cmd-status');
+  if (pwrCmdStatus) {
+    pwrCmdStatus.innerText = 'Halts motors cleanly before powering off (/robot/power_cmd)';
+    pwrCmdStatus.style.color = 'var(--text-muted)';
+  }
+
   if (r) {
     updateModalContent(r);
     if (wifiPanelOpen) {
@@ -658,6 +664,20 @@ function updateModalContent(r) {
     const hasPower = r.health.battery_power_str && r.health.battery_power_str !== '--';
     powerModalEl.innerText = hasPower ? r.health.battery_power_str : (r.health.battery_v && r.health.battery_v !== '--' ? 'Voltage Only' : '--');
     powerModalEl.style.color = hasPower ? '#38bdf8' : 'var(--text-muted)';
+  }
+
+  const isWsOpen = Boolean(r.online && activeWebSockets[r.id] && activeWebSockets[r.id].readyState === WebSocket.OPEN);
+  const btnShutdown = document.getElementById('btn-modal-shutdown');
+  const btnReboot = document.getElementById('btn-modal-reboot');
+  if (btnShutdown) {
+    btnShutdown.disabled = !isWsOpen;
+    btnShutdown.style.opacity = isWsOpen ? '1' : '0.45';
+    btnShutdown.style.cursor = isWsOpen ? 'pointer' : 'not-allowed';
+  }
+  if (btnReboot) {
+    btnReboot.disabled = !isWsOpen;
+    btnReboot.style.opacity = isWsOpen ? '1' : '0.45';
+    btnReboot.style.cursor = isWsOpen ? 'pointer' : 'not-allowed';
   }
 
   const hasLat = (r.gps.lat !== null && r.gps.lat !== undefined && !isNaN(r.gps.lat));
@@ -1131,6 +1151,16 @@ function initEventListeners() {
     };
   });
 
+  const btnModalShutdown = document.getElementById('btn-modal-shutdown');
+  if (btnModalShutdown) {
+    btnModalShutdown.onclick = () => triggerModalPowerCommand('shutdown');
+  }
+
+  const btnModalReboot = document.getElementById('btn-modal-reboot');
+  if (btnModalReboot) {
+    btnModalReboot.onclick = () => triggerModalPowerCommand('reboot');
+  }
+
   document.getElementById('btn-close-settings').onclick = () => {
     document.getElementById('settings-modal').classList.add('hidden');
   };
@@ -1224,5 +1254,37 @@ function initEventListeners() {
       const container = document.getElementById('debug-log-container');
       if (container) container.innerHTML = '';
     };
+  }
+}
+
+function triggerModalPowerCommand(command) {
+  if (!selectedRobotId || !realTelemetry[selectedRobotId]) return;
+  const r = realTelemetry[selectedRobotId];
+  const rNum = String(r.id).padStart(2, '0');
+  const statusEl = document.getElementById('modal-power-cmd-status');
+
+  const isReboot = command === 'reboot';
+  const verb = isReboot ? 'REBOOT' : 'SHUT DOWN';
+  const detail = isReboot
+    ? 'Motors will stop and the Raspberry Pi 5 will restart.'
+    : 'Motors will stop and the Raspberry Pi 5 will power off completely (you will need to power-cycle it to turn it back on).';
+
+  const confirmed = window.confirm(`${verb} ConeRobot ${rNum} (${r.ip || 'unknown IP'})?\n\n${detail}`);
+  if (!confirmed) return;
+
+  const sent = (typeof sendRobotPowerCommand === 'function')
+    ? sendRobotPowerCommand(r.id, command)
+    : false;
+
+  if (statusEl) {
+    if (sent) {
+      statusEl.innerText = isReboot
+        ? `↻ Reboot command sent to ConeRobot ${rNum} — waiting for disconnect...`
+        : `⏻ Shutdown command sent to ConeRobot ${rNum} — wait ~10s before cutting battery power.`;
+      statusEl.style.color = isReboot ? '#fbbf24' : '#f87171';
+    } else {
+      statusEl.innerText = `⚠️ Could not send ${command}: WebSocket is not connected.`;
+      statusEl.style.color = '#f87171';
+    }
   }
 }
