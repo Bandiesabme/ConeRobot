@@ -28,13 +28,11 @@ except ImportError:
     missing_pkgs.append("adafruit-blinka")
 
 try:
-    from struct import pack_into
     from adafruit_bno08x import (
         BNO_REPORT_ACCELEROMETER,
         BNO_REPORT_GYROSCOPE,
         BNO_REPORT_GAME_ROTATION_VECTOR,
         BNO_REPORT_ROTATION_VECTOR,
-        Packet,
     )
     from adafruit_bno08x.i2c import BNO08X_I2C
     print("  ✓ adafruit-circuitpython-bno08x found.")
@@ -42,100 +40,20 @@ except ImportError:
     missing_pkgs.append("adafruit-circuitpython-bno08x")
 
 
-class ReliableBNO08X_I2C(BNO08X_I2C):
-    """
-    Subclass of BNO08X_I2C that:
-    1. Strictly maintains independent Host TX sequence numbers (0, 1, 2...) so the
-       BNO080 sensor hub does not drop outgoing SET_FEATURE_COMMAND packets.
-    2. Filters empty polling noise ('data_length=0' and '** DONE! **') from debug logs.
-    3. Enables features directly on Channel 2 without timing out waiting for 0xFC,
-       which BNO080 (firmware 3.2.13) only sends upon explicit GET_FEATURE_REQUEST (0xFE).
-    """
-    def __init__(self, i2c_bus, reset=None, address=0x4A, debug=False):
-        self._tx_seq = [0, 0, 0, 0, 0, 0]
-        self._enabled_features = set()
-        super().__init__(i2c_bus, reset=reset, address=address, debug=debug)
-
-    def _dbg(self, *args, **kwargs):
-        if not self._debug:
-            return
-        msg = " ".join(str(a) for a in args)
-        if "data_length=0" in msg or "** DONE! **" in msg:
-            return
-        print("DBG::\t\t", *args, **kwargs)
-
-    def _send_packet(self, channel, data):
-        data_length = len(data)
-        write_length = data_length + 4
-
-        pack_into("<H", self._data_buffer, 0, write_length)
-        self._data_buffer[2] = channel
-        self._data_buffer[3] = self._tx_seq[channel]
-        for idx, send_byte in enumerate(data):
-            self._data_buffer[4 + idx] = send_byte
-        packet = Packet(self._data_buffer)
-        self._dbg(f"Sending packet (Host TX Seq {self._tx_seq[channel]} on Ch {channel}):")
-        self._dbg(packet)
-        with self.bus_device_obj as i2c:
-            i2c.write(self._data_buffer, end=write_length)
-
-        self._tx_seq[channel] = (self._tx_seq[channel] + 1) % 256
-
-    def drain_queue(self, max_packets=20, delay=0.01):
-        """Drains any pending SHTP packets (e.g. startup advertisements, product ID fragments)."""
-        count = 0
-        for _ in range(max_packets):
-            try:
-                if not self._data_ready:
-                    break
-                self._process_available_packets(max_packets=1)
-                count += 1
-            except Exception:
-                pass
-            time.sleep(delay)
-        return count
-
-    def enable_feature(self, feature_id, report_interval=50000, timeout_s=1.5):
-        """Send SET_FEATURE_COMMAND (0xFD) on Channel 2 with retries until sensor reports begin arriving."""
-        set_feature_report = bytearray(17)
-        pack_into(
-            "<BBBHIII",
-            set_feature_report,
-            0,
-            0xFD,            # SHTP_REPORT_SET_FEATURE_COMMAND
-            feature_id,      # Feature ID
-            0,               # Feature flags
-            0,               # Change sensitivity
-            report_interval, # Report interval in microseconds
-            0,               # Batch interval
-            0,               # Sensor-specific configuration
-        )
-
-        start_t = time.time()
-        while time.time() - start_t < timeout_s:
-            # Drain any pending output packets before sending to prevent queue collision
-            self.drain_queue(max_packets=5, delay=0.005)
-            self._send_packet(2, set_feature_report)
-
-            # Wait and poll for incoming sensor reports on Channel 3
-            poll_start = time.time()
-            while time.time() - poll_start < 0.25:
-                try:
-                    self._process_available_packets()
-                except Exception:
-                    pass
-                if feature_id in self._enabled_features:
-                    return True
-                time.sleep(0.01)
-
-        if feature_id not in self._enabled_features:
-            raise RuntimeError(f"Sensor did not start streaming reports for feature 0x{feature_id:02X}")
-        return True
-
-    def _handle_sensor_report(self, report_id, report_bytes):
-        # Acknowledge feature active when data packets arrive on Channel 3
-        self._enabled_features.add(report_id)
-        super()._handle_sensor_report(report_id, report_bytes)
+def enable_and_verify(sensor, feature_id, timeout_s=1.0):
+    """Enable a BNO08x feature via stock BNO08X_I2C and confirm a Channel 3 report arrives."""
+    sensor.enable_feature(feature_id)
+    t0 = time.monotonic()
+    while (time.monotonic() - t0) < timeout_s:
+        try:
+            sensor._process_available_packets()
+        except Exception:
+            pass
+        readings = getattr(sensor, "_readings", None)
+        if isinstance(readings, dict) and feature_id in readings:
+            return True
+        time.sleep(0.015)
+    raise RuntimeError(f"Sensor did not start streaming reports for feature 0x{feature_id:02X}")
 
 try:
     import smbus2 as smbus
@@ -196,19 +114,24 @@ try:
     # Blinka maps (board.SCL, board.SDA) to Linux /dev/i2c-1 (routed to GPIO 10/11 via i2c1-pi5,pins_10_11)
     i2c = busio.I2C(board.SCL, board.SDA, frequency=100000)
     print(f"  Connecting to BNO08x at I2C address 0x{target_addr:02X}...")
-    sensor = ReliableBNO08X_I2C(i2c, address=target_addr, debug=debug_mode)
+    sensor = BNO08X_I2C(i2c, address=target_addr, debug=debug_mode)
     print(f"  ✓ SHTP transport established with BNO08x at 0x{target_addr:02X}.")
-    
+
     # Drain any remaining Product ID slices from initialization
-    drained = sensor.drain_queue(max_packets=15, delay=0.02)
-    time.sleep(0.1)
+    time.sleep(0.15)
+    for _ in range(10):
+        try:
+            sensor._process_available_packets()
+        except Exception:
+            pass
+        time.sleep(0.01)
 
     # Test Enabling Rotation Reports
     print("  Enabling Game Rotation Vector (6-DOF, Feature 0x08)...")
     game_ok = False
     for attempt in range(1, 4):
         try:
-            sensor.enable_feature(BNO_REPORT_GAME_ROTATION_VECTOR)
+            enable_and_verify(sensor, BNO_REPORT_GAME_ROTATION_VECTOR)
             game_ok = True
             print(f"  ✓ Game Rotation Vector active and streaming (attempt {attempt})!")
             break
@@ -221,7 +144,7 @@ try:
         print("  ⚠️ Game Rotation Vector did not stream. Trying Absolute Rotation Vector (9-DOF / Compass, Feature 0x05)...")
         for attempt in range(1, 4):
             try:
-                sensor.enable_feature(BNO_REPORT_ROTATION_VECTOR)
+                enable_and_verify(sensor, BNO_REPORT_ROTATION_VECTOR)
                 print(f"  ✓ Absolute Rotation Vector active and streaming (attempt {attempt})!")
                 break
             except Exception as e:
@@ -231,13 +154,13 @@ try:
 
     # Enable Gyro & Accel
     try:
-        sensor.enable_feature(BNO_REPORT_GYROSCOPE)
+        enable_and_verify(sensor, BNO_REPORT_GYROSCOPE)
         print("  ✓ Gyroscope report enabled.")
     except Exception as e:
         print(f"  ⚠️ Gyroscope report warning: {e}")
 
     try:
-        sensor.enable_feature(BNO_REPORT_ACCELEROMETER)
+        enable_and_verify(sensor, BNO_REPORT_ACCELEROMETER)
         print("  ✓ Accelerometer report enabled.")
     except Exception as e:
         print(f"  ⚠️ Accelerometer report warning: {e}")

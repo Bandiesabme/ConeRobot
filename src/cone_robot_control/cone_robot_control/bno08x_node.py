@@ -36,111 +36,13 @@ except ImportError:
 try:
     import board
     import busio
-    from struct import pack_into
     from adafruit_bno08x import (
         BNO_REPORT_ACCELEROMETER,
         BNO_REPORT_GYROSCOPE,
         BNO_REPORT_GAME_ROTATION_VECTOR,
         BNO_REPORT_ROTATION_VECTOR,
-        Packet,
     )
     from adafruit_bno08x.i2c import BNO08X_I2C
-
-    class ReliableBNO08X_I2C(BNO08X_I2C):
-        """
-        Subclass of BNO08X_I2C that strictly maintains independent Host TX sequence numbers.
-        The stock CircuitPython driver overwrites self._sequence_number with the sensor's
-        incoming sequence numbers, causing outgoing SET_FEATURE packets to jump sequence numbers
-        (e.g., from 0 directly to 5), which causes the BNO080 sensor hub to reject the packet.
-        """
-        def __init__(self, i2c_bus, reset=None, address=0x4A, debug=False):
-            self._tx_seq = [0, 0, 0, 0, 0, 0]
-            self._enabled_features = set()
-            super().__init__(i2c_bus, reset=reset, address=address, debug=debug)
-
-        def _dbg(self, *args, **kwargs):
-            if not self._debug:
-                return
-            msg = " ".join(str(a) for a in args)
-            if "data_length=0" in msg or "** DONE! **" in msg:
-                return
-            print("DBG::\t\t", *args, **kwargs)
-
-        def _send_packet(self, channel, data):
-            data_length = len(data)
-            write_length = data_length + 4
-
-            pack_into("<H", self._data_buffer, 0, write_length)
-            self._data_buffer[2] = channel
-            self._data_buffer[3] = self._tx_seq[channel]
-            for idx, send_byte in enumerate(data):
-                self._data_buffer[4 + idx] = send_byte
-            packet = Packet(self._data_buffer)
-            self._dbg(f"Sending packet (Host TX Seq {self._tx_seq[channel]} on Ch {channel}):")
-            self._dbg(packet)
-            with self.bus_device_obj as i2c:
-                i2c.write(self._data_buffer, end=write_length)
-
-            self._tx_seq[channel] = (self._tx_seq[channel] + 1) % 256
-
-        def drain_queue(self, max_packets=20, delay=0.01):
-            """Drains pending SHTP packets (boot advertisements, product ID fragments)."""
-            count = 0
-            for _ in range(max_packets):
-                try:
-                    if not self._data_ready:
-                        break
-                    self._process_available_packets(max_packets=1)
-                    count += 1
-                except Exception:
-                    pass
-                time.sleep(delay)
-            return count
-
-        def enable_feature(self, feature_id, report_interval=50000, timeout_s=1.5):
-            """
-            Send SET_FEATURE_COMMAND (0xFD) on Channel 2 and retry until a real
-            sensor report for `feature_id` arrives on Channel 3.
-            """
-            set_feature_report = bytearray(17)
-            pack_into(
-                "<BBBHIII",
-                set_feature_report,
-                0,
-                0xFD,            # SHTP_REPORT_SET_FEATURE_COMMAND
-                feature_id,      # Feature ID
-                0,               # Feature flags
-                0,               # Change sensitivity
-                report_interval, # Report interval in microseconds
-                0,               # Batch interval
-                0,               # Sensor-specific configuration
-            )
-
-            self._enabled_features.discard(feature_id)
-            start_t = time.monotonic()
-            while (time.monotonic() - start_t) < timeout_s:
-                self.drain_queue(max_packets=5, delay=0.005)
-                self._send_packet(2, set_feature_report)
-
-                poll_start = time.monotonic()
-                while (time.monotonic() - poll_start) < 0.25:
-                    try:
-                        self._process_available_packets()
-                    except Exception:
-                        pass
-                    if feature_id in self._enabled_features:
-                        return True
-                    time.sleep(0.01)
-
-            if feature_id not in self._enabled_features:
-                raise RuntimeError(
-                    f"Sensor did not start streaming reports for feature 0x{feature_id:02X}"
-                )
-            return True
-
-        def _handle_sensor_report(self, report_id, report_bytes):
-            self._enabled_features.add(report_id)
-            super()._handle_sensor_report(report_id, report_bytes)
 
     HARDWARE_LIBS_AVAILABLE = True
 except (ImportError, NotImplementedError):
@@ -272,26 +174,35 @@ class BNO08xNode(Node):
                 pass
             time.sleep(delay_s)
 
-    def _enable_feature_safe(self, feature_id, feature_name="feature", max_attempts=3):
+    def _enable_feature_safe(self, feature_id, feature_name="feature", max_attempts=3, verify_timeout_s=0.8):
         """
-        Enable a feature on BNO08x with retries.
+        Enable a feature using stock BNO08X_I2C.enable_feature() and verify that a real
+        Channel 3 report actually arrives in `self.sensor._readings`.
         """
         if not self.sensor:
             return False
 
-        if hasattr(self.sensor, '_enabled_features') and feature_id in self.sensor._enabled_features:
-            return True
-
         for attempt in range(1, max_attempts + 1):
             try:
                 self.sensor.enable_feature(feature_id)
-                self.get_logger().info(f'BNO08x: {feature_name} (ID 0x{feature_id:02X}) enabled.')
-                return True
+                t0 = time.monotonic()
+                while (time.monotonic() - t0) < verify_timeout_s:
+                    try:
+                        self.sensor._process_available_packets()
+                    except Exception:
+                        pass
+                    readings = getattr(self.sensor, '_readings', None)
+                    if isinstance(readings, dict) and feature_id in readings:
+                        self.get_logger().info(f'BNO08x: {feature_name} (ID 0x{feature_id:02X}) enabled and streaming.')
+                        return True
+                    time.sleep(0.015)
+
+                raise RuntimeError(f'No Channel 3 report received for feature 0x{feature_id:02X} within {verify_timeout_s}s')
             except Exception as e:
                 self.get_logger().warn(
                     f'BNO08x: attempt {attempt}/{max_attempts} to enable {feature_name} (ID 0x{feature_id:02X}) failed: {e}'
                 )
-                self._drain_packets(max_packets=3, delay_s=0.02)
+                self._drain_packets(max_packets=5, delay_s=0.015)
                 time.sleep(0.10)
 
         return False
@@ -332,10 +243,10 @@ class BNO08xNode(Node):
                         # so Pi 5 dtoverlay=i2c1-pi5,pins_10_11 routes /dev/i2c-1 to GPIO 10/11 automatically.
                         self.i2c_bus = busio.I2C(board.SCL, board.SDA, frequency=100000)
 
-                    self.sensor = ReliableBNO08X_I2C(self.i2c_bus, address=self.i2c_address)
-                    # Allow BNO08x SH-2 internal processor to settle after soft-reset and drain boot packets
-                    time.sleep(0.45)
-                    self._drain_packets(max_packets=15, delay_s=0.01)
+                    self.sensor = BNO08X_I2C(self.i2c_bus, address=self.i2c_address)
+                    # Drain any trailing Product ID slices after stock BNO08X_I2C init
+                    time.sleep(0.20)
+                    self._drain_packets(max_packets=10, delay_s=0.01)
 
                     # Determine primary and fallback rotation features
                     if self.use_game_rotation:
@@ -514,19 +425,17 @@ class BNO08xNode(Node):
                     self._init_sensor()
                     return
 
-            # Self-healing: if the BNO08x missed SET_FEATURE on boot or soft-reset mid-run,
-            # first try re-sending SET_FEATURE_COMMAND (0xFD); if that still doesn't restore
-            # streaming (e.g. Host TX sequence desync after brownout/reset), perform a full
-            # soft-reset + fresh ReliableBNO08X_I2C re-initialization.
+            # Self-healing: if the BNO08x soft-reset mid-run, first try re-enabling features;
+            # if reports still do not resume within 60 ticks (~1.2 s), perform a full re-init.
             if "report found, is it enabled" in err_str and self.sensor is not None:
                 if self.consecutive_errors in (5, 25):
                     try:
                         with i2c_bus_lock(1):
                             self._drain_packets(max_packets=8, delay_s=0.005)
                             feat = BNO_REPORT_GAME_ROTATION_VECTOR if self.use_game_rotation else BNO_REPORT_ROTATION_VECTOR
-                            self.sensor.enable_feature(feat, timeout_s=0.8)
-                            self.sensor.enable_feature(BNO_REPORT_GYROSCOPE, timeout_s=0.6)
-                            self.sensor.enable_feature(BNO_REPORT_ACCELEROMETER, timeout_s=0.6)
+                            self.sensor.enable_feature(feat)
+                            self.sensor.enable_feature(BNO_REPORT_GYROSCOPE)
+                            self.sensor.enable_feature(BNO_REPORT_ACCELEROMETER)
                     except Exception:
                         pass
                 elif self.consecutive_errors >= 60:
