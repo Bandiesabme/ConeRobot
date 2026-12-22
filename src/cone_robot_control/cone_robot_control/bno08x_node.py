@@ -83,8 +83,25 @@ try:
 
             self._tx_seq[channel] = (self._tx_seq[channel] + 1) % 256
 
-        def enable_feature(self, feature_id, report_interval=50000):
-            """Send SET_FEATURE_COMMAND (0xFD) on Channel 2 and register feature."""
+        def drain_queue(self, max_packets=20, delay=0.01):
+            """Drains pending SHTP packets (boot advertisements, product ID fragments)."""
+            count = 0
+            for _ in range(max_packets):
+                try:
+                    if not self._data_ready:
+                        break
+                    self._process_available_packets(max_packets=1)
+                    count += 1
+                except Exception:
+                    pass
+                time.sleep(delay)
+            return count
+
+        def enable_feature(self, feature_id, report_interval=50000, timeout_s=1.5):
+            """
+            Send SET_FEATURE_COMMAND (0xFD) on Channel 2 and retry until a real
+            sensor report for `feature_id` arrives on Channel 3.
+            """
             set_feature_report = bytearray(17)
             pack_into(
                 "<BBBHIII",
@@ -98,15 +115,28 @@ try:
                 0,               # Batch interval
                 0,               # Sensor-specific configuration
             )
-            self._send_packet(2, set_feature_report)
-            self._enabled_features.add(feature_id)
-            time.sleep(0.04)
-            for _ in range(5):
-                try:
-                    self._process_available_packets()
-                except Exception:
-                    pass
-                time.sleep(0.01)
+
+            self._enabled_features.discard(feature_id)
+            start_t = time.monotonic()
+            while (time.monotonic() - start_t) < timeout_s:
+                self.drain_queue(max_packets=5, delay=0.005)
+                self._send_packet(2, set_feature_report)
+
+                poll_start = time.monotonic()
+                while (time.monotonic() - poll_start) < 0.25:
+                    try:
+                        self._process_available_packets()
+                    except Exception:
+                        pass
+                    if feature_id in self._enabled_features:
+                        return True
+                    time.sleep(0.01)
+
+            if feature_id not in self._enabled_features:
+                raise RuntimeError(
+                    f"Sensor did not start streaming reports for feature 0x{feature_id:02X}"
+                )
+            return True
 
         def _handle_sensor_report(self, report_id, report_bytes):
             self._enabled_features.add(report_id)
@@ -484,19 +514,33 @@ class BNO08xNode(Node):
                     self._init_sensor()
                     return
 
-            # Self-healing: if the BNO08x finished soft-reset after the initial enable_feature
-            # packet or reset mid-run, automatically re-send SET_FEATURE_COMMAND (0xFD)
+            # Self-healing: if the BNO08x missed SET_FEATURE on boot or soft-reset mid-run,
+            # first try re-sending SET_FEATURE_COMMAND (0xFD); if that still doesn't restore
+            # streaming (e.g. Host TX sequence desync after brownout/reset), perform a full
+            # soft-reset + fresh ReliableBNO08X_I2C re-initialization.
             if "report found, is it enabled" in err_str and self.sensor is not None:
-                if self.consecutive_errors in (5, 25, 50) or (self.consecutive_errors % 50 == 25):
+                if self.consecutive_errors in (5, 25):
                     try:
                         with i2c_bus_lock(1):
                             self._drain_packets(max_packets=8, delay_s=0.005)
                             feat = BNO_REPORT_GAME_ROTATION_VECTOR if self.use_game_rotation else BNO_REPORT_ROTATION_VECTOR
-                            self.sensor.enable_feature(feat)
-                            self.sensor.enable_feature(BNO_REPORT_GYROSCOPE)
-                            self.sensor.enable_feature(BNO_REPORT_ACCELEROMETER)
+                            self.sensor.enable_feature(feat, timeout_s=0.8)
+                            self.sensor.enable_feature(BNO_REPORT_GYROSCOPE, timeout_s=0.6)
+                            self.sensor.enable_feature(BNO_REPORT_ACCELEROMETER, timeout_s=0.6)
                     except Exception:
                         pass
+                elif self.consecutive_errors >= 60:
+                    now_m = time.monotonic()
+                    if (now_m - self._last_bus_recovery_time) >= 10.0:
+                        self._last_bus_recovery_time = now_m
+                        self.get_logger().warn(
+                            f'BNO08x missing reports for {self.consecutive_errors} ticks '
+                            f'({e}) — performing full soft-reset & re-init...'
+                        )
+                        self.consecutive_errors = 0
+                        self.sensor = None
+                        self._init_sensor()
+                        return
             if self.consecutive_errors % 50 == 1 and self.consecutive_errors > 1:
                 self.get_logger().warn(
                     f'Transient BNO08x I2C read error (suppressed, count={self.consecutive_errors}): {e}'
